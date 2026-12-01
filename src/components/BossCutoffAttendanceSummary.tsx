@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from "react";
-import { Employee, Attendance, PayrollPeriod, LeaveRequest, NoWorkDay } from "../types";
-import { formatTo12Hour, getBusinessDate, calculateLateMinutes, isEmployeeScheduledWorkingDay, getEmployeeShiftSummaryLabel } from "../utils";
+import { Employee, Attendance, PayrollPeriod, LeaveRequest, NoWorkDay, AppSettings } from "../types";
+import { formatTo12Hour, getBusinessDate, calculateLateMinutes, isEmployeeScheduledWorkingDay, getEmployeeShiftSummaryLabel, getCutoffExpectedWorkingDays } from "../utils";
 import { 
   FileDown, 
   Calendar, 
@@ -30,6 +30,7 @@ interface BossCutoffAttendanceSummaryProps {
   dstOffset?: number;
   gracePeriodMinutes?: number;
   initialPeriodId?: string;
+  settings?: AppSettings;
   onRefresh?: () => void;
 }
 
@@ -71,6 +72,7 @@ export default function BossCutoffAttendanceSummary({
   dstOffset = 0,
   gracePeriodMinutes = 0,
   initialPeriodId,
+  settings,
   onRefresh
 }: BossCutoffAttendanceSummaryProps) {
   // 1. Cutoff Period Selection
@@ -186,9 +188,29 @@ export default function BossCutoffAttendanceSummary({
     return new Map<string, NoWorkDay>((noWorkDays || []).map(nw => [nw.date, nw]));
   }, [noWorkDays]);
 
+  const noWorkDateSet = useMemo(() => {
+    return new Set((noWorkDays || []).map(nw => nw.date));
+  }, [noWorkDays]);
+
+  const activePeriodObj = useMemo(() => {
+    if (selectedPeriodId === "custom") return null;
+    return periods.find(p => p.periodId === selectedPeriodId) || null;
+  }, [selectedPeriodId, periods]);
+
+  const effectiveSettings = useMemo(() => ({
+    ...(settings || {}),
+    workHourStart,
+    workHourEnd
+  }), [settings, workHourStart, workHourEnd]);
+
   const totalWorkingDaysInCutoff = useMemo(() => {
-    return datesInRange.filter(d => !d.isWeekend && !noWorkMap.has(d.dateStr)).length;
-  }, [datesInRange, noWorkMap]);
+    const rawCount = datesInRange.filter(d => !d.isWeekend && !noWorkMap.has(d.dateStr)).length;
+    const cap =
+      typeof activePeriodObj?.workingDaysPerCutoff === "number"
+        ? activePeriodObj.workingDaysPerCutoff
+        : (settings?.standardWorkingDaysPerCutoff ?? (datesInRange.length <= 18 ? 10 : 0));
+    return cap > 0 ? Math.min(cap, rawCount) : rawCount;
+  }, [datesInRange, noWorkMap, activePeriodObj, settings?.standardWorkingDaysPerCutoff]);
 
   // Compile Cutoff Summaries for all cutoff-eligible employees (Active + Inactive/Resigned who worked or have records in this cutoff)
   const employeeSummaries = useMemo<EmployeeCutoffSummary[]>(() => {
@@ -248,7 +270,7 @@ export default function BossCutoffAttendanceSummary({
           if (
             dStr >= customStartDate &&
             dStr <= customEndDate &&
-            isEmployeeScheduledWorkingDay(emp, dStr, { workHourStart, workHourEnd })
+            isEmployeeScheduledWorkingDay(emp, dStr, effectiveSettings)
           ) {
             if (req.type === "Paid Leave") paidLeaveDateSet.add(dStr);
             else if (req.type === "Birthday Leave") bdayLeaveDateSet.add(dStr);
@@ -311,7 +333,7 @@ export default function BossCutoffAttendanceSummary({
 
       const daysBreakdown: DayBreakdown[] = datesInRange.map(dateObj => {
         const dStr = dateObj.dateStr;
-        const isScheduledWorkDay = isEmployeeScheduledWorkingDay(emp, dStr, { workHourStart, workHourEnd });
+        const isScheduledWorkDay = isEmployeeScheduledWorkingDay(emp, dStr, effectiveSettings);
         const isRestDayForEmp = !isScheduledWorkDay;
         const noWorkEntry = noWorkMap.get(dStr);
         const log = logMap.get(dStr);
@@ -526,13 +548,34 @@ export default function BossCutoffAttendanceSummary({
         };
       });
 
-      const totalExpected = presentCount + absentCount;
+      let maxLoggedDateStr = "";
+      empLogs.forEach((l) => { if (l.date && l.date > maxLoggedDateStr) maxLoggedDateStr = l.date; });
+      paidLeaveDateSet.forEach((d) => { if (d > maxLoggedDateStr) maxLoggedDateStr = d; });
+      bdayLeaveDateSet.forEach((d) => { if (d > maxLoggedDateStr) maxLoggedDateStr = d; });
+
+      const cutoffExpectedInfo = getCutoffExpectedWorkingDays({
+        emp,
+        startDate: customStartDate,
+        endDate: customEndDate,
+        noWorkDateSet,
+        settings: effectiveSettings,
+        period: activePeriodObj,
+        todayStr,
+        maxLoggedDateStr: maxLoggedDateStr || undefined
+      });
+
+      const cappedAbsentCount =
+        cutoffExpectedInfo.targetDaysPerCutoff !== null
+          ? Math.min(absentCount, Math.max(0, cutoffExpectedInfo.elapsedExpectedDays - presentCount))
+          : absentCount;
+
+      const totalExpected = presentCount + cappedAbsentCount;
       const rate = totalExpected > 0 ? Math.round((presentCount / totalExpected) * 100) : 100;
 
       return {
         employee: emp,
         presentDays: presentCount,
-        absentDays: absentCount,
+        absentDays: cappedAbsentCount,
         paidLeaveDays: paidLeaveDateSet.size,
         birthdayLeaveDays: bdayLeaveDateSet.size,
         totalOTHours: parseFloat(((totalOT || 0)).toFixed(2)),
@@ -542,7 +585,7 @@ export default function BossCutoffAttendanceSummary({
         days: daysBreakdown
       };
     });
-  }, [employees, attendance, requests, datesInRange, customStartDate, customEndDate, workHourStart, workHourEnd, gracePeriodMinutes, noWorkMap]);
+  }, [employees, attendance, requests, datesInRange, customStartDate, customEndDate, effectiveSettings, activePeriodObj, gracePeriodMinutes, noWorkMap, noWorkDateSet]);
 
   // Overall Cutoff Aggregates
   const overallMetrics = useMemo(() => {

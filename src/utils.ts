@@ -1,4 +1,4 @@
-import { Employee, Attendance, DayOfWeek, DaySchedule, WeeklySchedule, ScheduleOverride, EffectiveSchedule, SalaryRateRecord, ShiftGroup } from "./types";
+import { Employee, Attendance, DayOfWeek, DaySchedule, WeeklySchedule, ScheduleOverride, EffectiveSchedule, SalaryRateRecord, ShiftGroup, PayrollPeriod, AppSettings } from "./types";
 import { OFFICIAL_JOEMARIE_PANGAN, OFFICIAL_STAFF_ROSTER } from "@/officialStaffBackup";
 
 export const generateMockEmployees = (): Employee[] => {
@@ -1799,6 +1799,206 @@ export function getEmployeeExpectedWorkingDates(
     cur.setDate(cur.getDate() + 1);
   }
   return dates;
+}
+
+/**
+ * Resolves the authoritative expected working days for a cutoff period:
+ * - Honors explicit period.workingDaysPerCutoff (or settings.standardWorkingDaysPerCutoff, defaulting to 10 days/cutoff for standard <= 18-day cutoffs; 0 = auto from shift calendar).
+ * - Excludes Company No Work Days and scheduled Rest Days.
+ * - Tracks elapsed scheduled days up to today (or max logged date) so future unelapsed shifts are NEVER falsely counted as Absent.
+ */
+export function getCutoffExpectedWorkingDays(params: {
+  emp?: Employee | null;
+  startDate: string;
+  endDate: string;
+  noWorkDateSet?: Set<string>;
+  settings?: Partial<AppSettings> | null;
+  period?: Partial<PayrollPeriod> | null;
+  todayStr?: string;
+  maxLoggedDateStr?: string;
+}): {
+  scheduledDates: string[];
+  elapsedScheduledDates: string[];
+  expectedDays: number;
+  elapsedExpectedDays: number;
+  targetDaysPerCutoff: number | null;
+  capDate: string;
+} {
+  const {
+    emp,
+    startDate,
+    endDate,
+    noWorkDateSet = new Set<string>(),
+    settings,
+    period,
+    todayStr,
+    maxLoggedDateStr
+  } = params;
+
+  const scheduledDates = getEmployeeExpectedWorkingDates(emp, startDate, endDate, noWorkDateSet, settings);
+  if (!startDate || !endDate) {
+    return {
+      scheduledDates,
+      elapsedScheduledDates: scheduledDates,
+      expectedDays: scheduledDates.length,
+      elapsedExpectedDays: scheduledDates.length,
+      targetDaysPerCutoff: null,
+      capDate: endDate || ""
+    };
+  }
+
+  const startObj = new Date(startDate + "T12:00:00");
+  const endObj = new Date(endDate + "T12:00:00");
+  const spanDays =
+    !isNaN(startObj.getTime()) && !isNaN(endObj.getTime()) && endObj >= startObj
+      ? Math.round((endObj.getTime() - startObj.getTime()) / 86400000) + 1
+      : 15;
+
+  let targetDaysPerCutoff: number | null = null;
+  if (typeof period?.workingDaysPerCutoff === "number") {
+    targetDaysPerCutoff = period.workingDaysPerCutoff > 0 ? period.workingDaysPerCutoff : null;
+  } else if (typeof settings?.standardWorkingDaysPerCutoff === "number") {
+    if (settings.standardWorkingDaysPerCutoff > 0) {
+      targetDaysPerCutoff = spanDays <= 18 ? settings.standardWorkingDaysPerCutoff : null;
+    } else {
+      targetDaysPerCutoff = null;
+    }
+  } else {
+    // Company default: 10 working days per standard semi-monthly/biweekly cutoff (<= 18 calendar days)
+    targetDaysPerCutoff = spanDays <= 18 ? 10 : null;
+  }
+
+  const expectedDays =
+    targetDaysPerCutoff !== null
+      ? Math.min(targetDaysPerCutoff, scheduledDates.length)
+      : scheduledDates.length;
+
+  const resolvedToday = todayStr || getBusinessDate(new Date(), emp || undefined, settings);
+  let capDate = endDate;
+  if (endDate > resolvedToday) {
+    capDate =
+      maxLoggedDateStr && maxLoggedDateStr > resolvedToday
+        ? (maxLoggedDateStr < endDate ? maxLoggedDateStr : endDate)
+        : resolvedToday;
+  }
+
+  const elapsedScheduledDates = scheduledDates.filter((d) => d <= capDate);
+  const elapsedExpectedDays =
+    targetDaysPerCutoff !== null
+      ? Math.min(expectedDays, elapsedScheduledDates.length)
+      : elapsedScheduledDates.length;
+
+  return {
+    scheduledDates,
+    elapsedScheduledDates,
+    expectedDays,
+    elapsedExpectedDays,
+    targetDaysPerCutoff,
+    capDate
+  };
+}
+
+/**
+ * Reconciles Present days, Paid/Birthday leaves, explicit Absent logs, and Unlogged days
+ * against a cutoff's elapsed expected working days so:
+ * - Rest-day or No-Work-day "Absent" stubs are ignored.
+ * - Future unelapsed days are not marked as Absent.
+ * - When a cutoff working-days cap (e.g. 10 working days/cutoff) applies,
+ *   Present + Leaves + Actual Absent never inflates past expected working days.
+ */
+export function computeCutoffAbsenceSummary(params: {
+  emp?: Employee | null;
+  empLogs: Partial<Attendance>[];
+  approvedLeaveDates: Set<string>;
+  paidLeavesCount: number;
+  bdayLeavesCount: number;
+  startDate: string;
+  endDate: string;
+  noWorkDateSet?: Set<string>;
+  settings?: Partial<AppSettings> | null;
+  period?: Partial<PayrollPeriod> | null;
+  todayStr?: string;
+}): {
+  presentLogs: Partial<Attendance>[];
+  expectedDays: number;
+  elapsedExpectedDays: number;
+  targetDaysPerCutoff: number | null;
+  absentLogsCount: number;
+  unloggedDays: number;
+  actualAbsences: number;
+  capDate: string;
+} {
+  const {
+    emp,
+    empLogs,
+    approvedLeaveDates,
+    paidLeavesCount,
+    bdayLeavesCount,
+    startDate,
+    endDate,
+    noWorkDateSet = new Set<string>(),
+    settings,
+    period,
+    todayStr
+  } = params;
+
+  const presentLogs = empLogs.filter(
+    (a) => a.status !== "Absent" && a.status !== "Absent Notice"
+  );
+
+  // Determine latest logged/leave date in this cutoff so manually entered future-dated logs still evaluate cleanly
+  let maxLoggedDateStr = "";
+  empLogs.forEach((a) => {
+    if (a.date && a.date > maxLoggedDateStr) maxLoggedDateStr = a.date;
+  });
+  approvedLeaveDates.forEach((d) => {
+    if (d > maxLoggedDateStr) maxLoggedDateStr = d;
+  });
+
+  const cutoffInfo = getCutoffExpectedWorkingDays({
+    emp,
+    startDate,
+    endDate,
+    noWorkDateSet,
+    settings,
+    period,
+    todayStr,
+    maxLoggedDateStr: maxLoggedDateStr || undefined
+  });
+
+  // Only count explicit Absent rows that fall on actual elapsed scheduled working days (never Rest Days / No Work Days / Leaves / Future)
+  const rawValidAbsentLogsCount = empLogs.filter((a) => {
+    if (a.status !== "Absent" && a.status !== "Absent Notice") return false;
+    if (!a.date) return false;
+    if (approvedLeaveDates.has(a.date) || noWorkDateSet.has(a.date)) return false;
+    if (a.date > cutoffInfo.capDate) return false;
+    return isEmployeeScheduledWorkingDay(emp, a.date, settings);
+  }).length;
+
+  const totalEffectiveDays = presentLogs.length + paidLeavesCount + bdayLeavesCount;
+  const maxPossibleAbsences = Math.max(0, cutoffInfo.elapsedExpectedDays - totalEffectiveDays);
+
+  const effectiveAbsentLogsCount =
+    cutoffInfo.targetDaysPerCutoff !== null
+      ? Math.min(rawValidAbsentLogsCount, maxPossibleAbsences)
+      : rawValidAbsentLogsCount;
+
+  const unloggedDays = Math.max(
+    0,
+    cutoffInfo.elapsedExpectedDays - totalEffectiveDays - effectiveAbsentLogsCount
+  );
+  const actualAbsences = effectiveAbsentLogsCount + unloggedDays;
+
+  return {
+    presentLogs,
+    expectedDays: cutoffInfo.expectedDays,
+    elapsedExpectedDays: cutoffInfo.elapsedExpectedDays,
+    targetDaysPerCutoff: cutoffInfo.targetDaysPerCutoff,
+    absentLogsCount: effectiveAbsentLogsCount,
+    unloggedDays,
+    actualAbsences,
+    capDate: cutoffInfo.capDate
+  };
 }
 
 export function getEmployeeShiftSummaryLabel(

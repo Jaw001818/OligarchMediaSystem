@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { db, handleFirestoreError, OperationType, collection, addDoc, doc, updateDoc, setDoc, deleteDoc, getDocs, query, where } from "../firebase";
 import { Employee, Attendance, Payroll, PayrollPeriod, LeaveRequest, CashAdvance, BossDebt, AppSettings, NoWorkDay, TraineePayoutOption, ShiftGroup, PaymentBasis } from "../types";
-import { sendNotificationEmail, sendBulkPayrollEmails, calculateLateMinutes, getBirthdayWeekInfo, getEmployeeRateForDate, calculateSalaryIncrease, getBusinessDate, calculateNightDifferentialHours, calculatePayableNightDiffHoursForLog, isLogSentToNightShift, getScheduleTimesForLog, getEmployeeSchedule, isEmployeeInTraining, getTrainingProgress, getEmployeeExpectedWorkingDates, getEmployeeShiftGroup, getEmployeeShiftSummaryLabel, isEmployeeScheduledWorkingDay } from "../utils";
+import { sendNotificationEmail, sendBulkPayrollEmails, calculateLateMinutes, getBirthdayWeekInfo, getEmployeeRateForDate, calculateSalaryIncrease, getBusinessDate, calculateNightDifferentialHours, calculatePayableNightDiffHoursForLog, isLogSentToNightShift, getScheduleTimesForLog, getEmployeeSchedule, isEmployeeInTraining, getTrainingProgress, getEmployeeExpectedWorkingDates, getEmployeeShiftGroup, getEmployeeShiftSummaryLabel, isEmployeeScheduledWorkingDay, getCutoffExpectedWorkingDays, computeCutoffAbsenceSummary } from "../utils";
 import BossCutoffAttendanceSummary from "./BossCutoffAttendanceSummary";
 import { subscribeToGoogleAuth, getAccessToken } from "../services/googleAuth";
 import { jsPDF } from "jspdf";
@@ -118,6 +118,9 @@ export default function PayrollManager({
   const [periodCutoffScope, setPeriodCutoffScope] = useState<"all" | "trainees_only" | "custom">("all");
   const [periodShiftFilter, setPeriodShiftFilter] = useState<"all" | "morning" | "evening">("all");
   const [periodPaymentBasis, setPeriodPaymentBasis] = useState<PaymentBasis>(settings?.defaultPaymentBasis || "prorated_hours");
+  const [periodWorkingDaysPerCutoff, setPeriodWorkingDaysPerCutoff] = useState<number>(
+    settings?.standardWorkingDaysPerCutoff ?? 10
+  );
   const [periodIsAdvance, setPeriodIsAdvance] = useState(false);
   const [periodTraineeAllowanceMode, setPeriodTraineeAllowanceMode] = useState<"cutoff_half" | "full_monthly" | "advanced">("cutoff_half");
   const [periodTraineeDefaultAdvanceAmt, setPeriodTraineeDefaultAdvanceAmt] = useState<number>(0);
@@ -998,6 +1001,7 @@ export default function PayrollManager({
         cutoffScope: periodCutoffScope,
         shiftFilter: periodShiftFilter,
         paymentBasis: periodPaymentBasis,
+        workingDaysPerCutoff: Math.max(0, Number(periodWorkingDaysPerCutoff) || 0),
         isAdvancePayroll: periodIsAdvance,
         traineeAllowanceMode: periodTraineeAllowanceMode,
         ...(periodTraineeAllowanceMode === "advanced" ? { traineeDefaultAdvanceAmount: Math.max(0, Number(periodTraineeDefaultAdvanceAmt) || 0) } : {}),
@@ -1018,6 +1022,7 @@ export default function PayrollManager({
       setPeriodCutoffScope("all");
       setPeriodShiftFilter("all");
       setPeriodPaymentBasis(settings?.defaultPaymentBasis || "prorated_hours");
+      setPeriodWorkingDaysPerCutoff(settings?.standardWorkingDaysPerCutoff ?? 10);
       setPeriodIsAdvance(false);
       setPeriodTraineeAllowanceMode("cutoff_half");
       setPeriodTraineeDefaultAdvanceAmt(0);
@@ -1098,6 +1103,26 @@ export default function PayrollManager({
     } catch (err) {
       console.error("Error updating cutoff shift scope:", err);
       showToast("Failed to update cutoff shift filter.", "error");
+    }
+  };
+
+  // Update active cutoff standard working days (e.g. 10 days/cutoff vs Auto shift calendar)
+  const toggleCutoffWorkingDays = async (days: number) => {
+    if (!selectedPeriodObj?.id) return;
+    try {
+      await updateDoc(doc(db, "payroll_periods", selectedPeriodObj.id), {
+        workingDaysPerCutoff: Math.max(0, days)
+      });
+      showToast(
+        days > 0
+          ? `Cutoff working days set to ${days} days.`
+          : "Cutoff working days switched to Auto Shift Calendar.",
+        "success"
+      );
+      onRefresh();
+    } catch (err) {
+      console.error("Error updating cutoff working days:", err);
+      showToast("Failed to update cutoff working days.", "error");
     }
   };
 
@@ -1263,18 +1288,28 @@ export default function PayrollManager({
       const paidLeavesCount = paidLeaveDays.size;
       const bdayLeavesCount = bdayLeaveDays.size;
 
-        const presentLogs = empLogs.filter(a => a.status !== "Absent");
-        const absentLogsCount = empLogs.filter(a => a.status === "Absent" && !approvedLeaveDates.has(a.date) && !noWorkDateSet.has(a.date)).length;
+        // Reconcile Present, Leaves, Scheduled Working Days (default 10d/cutoff), and Absences cleanly
+        const absenceRecon = computeCutoffAbsenceSummary({
+          emp,
+          empLogs,
+          approvedLeaveDates,
+          paidLeavesCount,
+          bdayLeavesCount,
+          startDate: period.startDate,
+          endDate: period.endDate,
+          noWorkDateSet,
+          settings,
+          period
+        });
+        const presentLogs = absenceRecon.presentLogs;
+        const absentLogsCount = absenceRecon.absentLogsCount;
 
         // B. Summarize attendance fields
         const totalOTHours = empLogs.reduce((sum, a) => sum + (a.otHours || 0), 0);
         const totalLateMinutes = empLogs.reduce((sum, a) => sum + (a.lateMinutes || 0), 0);
 
         // D. Formula computations
-        
-        // Calculate Expected Working Days based on this employee's shift schedule (Morning Mon-Fri vs Evening Mon-Sat)
-        const empExpectedDates = getEmployeeExpectedWorkingDates(emp, period.startDate, period.endDate, noWorkDateSet, settings);
-        const expectedDays = empExpectedDates.length;
+        const expectedDays = absenceRecon.expectedDays;
         const empShiftGroup = getEmployeeShiftGroup(emp, settings);
         const empShiftInfo = getEmployeeShiftSummaryLabel(emp, settings, period.startDate);
         const empDivisor = resolveEmployeeWorkingDivisor(emp);
@@ -1320,8 +1355,8 @@ export default function PayrollManager({
 
         const effectivePresentDays = presentLogs.length;
         const totalEffectiveDays = effectivePresentDays + paidLeavesCount + bdayLeavesCount;
-        const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
-        const actualAbsencesToDeduct = absentLogsCount + unloggedDays;
+        const unloggedDays = absenceRecon.unloggedDays;
+        const actualAbsencesToDeduct = absenceRecon.actualAbsences;
         const minuteRate = activeDailyRate / 8 / 60;
         const enableLateDeduct = settings?.enableLateDeduction ?? true;
 
@@ -2484,8 +2519,6 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const empNum = String(emp.employeeNumber);
       const empName = emp.fullName;
 
-      const empExpectedDates = getEmployeeExpectedWorkingDates(emp, selectedPeriodObj.startDate, selectedPeriodObj.endDate, noWorkDateSet, settings);
-      const expectedDays = empExpectedDates.length;
       const empShiftGroup = getEmployeeShiftGroup(emp, settings);
       const empShiftInfo = getEmployeeShiftSummaryLabel(emp, settings, selectedPeriodObj.startDate);
       const empDivisor = resolveEmployeeWorkingDivisor(emp);
@@ -2573,8 +2606,21 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const paidLeavesCount = paidLeaveDays.size;
       const bdayLeavesCount = bdayLeaveDays.size;
 
-      const presentLogs = empLogs.filter(a => a.status !== "Absent");
-      const absentLogsCount = empLogs.filter(a => a.status === "Absent" && !approvedLeaveDates.has(a.date) && !noWorkDateSet.has(a.date)).length;
+      const absenceRecon = computeCutoffAbsenceSummary({
+        emp,
+        empLogs,
+        approvedLeaveDates,
+        paidLeavesCount,
+        bdayLeavesCount,
+        startDate: selectedPeriodObj.startDate,
+        endDate: selectedPeriodObj.endDate,
+        noWorkDateSet,
+        settings,
+        period: selectedPeriodObj
+      });
+      const expectedDays = absenceRecon.expectedDays;
+      const presentLogs = absenceRecon.presentLogs;
+      const absentLogsCount = absenceRecon.absentLogsCount;
 
       const totalOTHours = empLogs.reduce((sum, a) => sum + (a.otHours || 0), 0);
       const totalLateMinutes = empLogs.reduce((sum, a) => sum + (a.lateMinutes || 0), 0);
@@ -2619,8 +2665,8 @@ Official electronic payroll notification. Printable payslip statement is accessi
 
       const effectivePresentDays = presentLogs.length;
       const totalEffectiveDays = effectivePresentDays + paidLeavesCount + bdayLeavesCount;
-      const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
-      const actualAbsencesToDeduct = absentLogsCount + unloggedDays;
+      const unloggedDays = absenceRecon.unloggedDays;
+      const actualAbsencesToDeduct = absenceRecon.actualAbsences;
       const enableLateDeduct = settings?.enableLateDeduction ?? true;
       const minuteRate = activeDailyRate / 8 / 60;
 
@@ -3286,9 +3332,6 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const empNum = String(emp.employeeNumber);
       const empName = emp.fullName;
 
-      const empExpectedDates = getEmployeeExpectedWorkingDates(emp, selectedPeriodObj.startDate, selectedPeriodObj.endDate, noWorkDateSet, settings);
-      const expectedDays = empExpectedDates.length;
-      const expectedHours = expectedDays * 8;
       const empDivisor = resolveEmployeeWorkingDivisor(emp);
       const activePaymentBasis = resolvePaymentBasis(emp, selectedPeriodObj);
 
@@ -3373,22 +3416,32 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const paidLeavesCount = paidLeaveDays.size;
       const bdayLeavesCount = bdayLeaveDays.size;
 
-      // Total tracked logged hours (excluding "Absent" rows)
-      const presentLogs = empLogs.filter(a => a.status !== "Absent");
+      const absenceRecon = computeCutoffAbsenceSummary({
+        emp,
+        empLogs,
+        approvedLeaveDates,
+        paidLeavesCount,
+        bdayLeavesCount,
+        startDate: selectedPeriodObj.startDate,
+        endDate: selectedPeriodObj.endDate,
+        noWorkDateSet,
+        settings,
+        period: selectedPeriodObj
+      });
+      const expectedDays = absenceRecon.expectedDays;
+      const expectedHours = expectedDays * 8;
+      const presentLogs = absenceRecon.presentLogs;
       const totalHoursWorked = presentLogs.reduce((sum, a) => sum + (a.hoursWorked || 0), 0);
       const totalLateMinutes = empLogs.reduce((sum, a) => sum + (a.lateMinutes || 0), 0);
-      let absentLogsCount = empLogs.filter(a => a.status === "Absent" && !approvedLeaveDates.has(a.date) && !noWorkDateSet.has(a.date)).length;
+      const absentLogsCount = absenceRecon.actualAbsences;
 
       // Approved leaves compensating for absence
       const totalApprovedLeaves = paidLeavesCount + bdayLeavesCount;
       const leaveHoursCompensated = totalApprovedLeaves * 8;
 
-      const totalEffectiveDays = presentLogs.length + paidLeavesCount + bdayLeavesCount;
-      const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
-      absentLogsCount += unloggedDays;
-
       const totalEffectiveHours = totalHoursWorked + leaveHoursCompensated;
-      const hoursDiscrepancy = expectedHours - totalEffectiveHours;
+      const elapsedExpectedHours = absenceRecon.elapsedExpectedDays * 8;
+      const hoursDiscrepancy = elapsedExpectedHours - totalEffectiveHours;
 
       const isTraineeAudit = isEmployeeInTraining(emp) || Boolean(pr?.isTrainingPayroll);
       const hasShortfall = isTraineeAudit ? false : hoursDiscrepancy > 0.1;
@@ -4043,7 +4096,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
     
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8);
-    doc.text("Present:", 20, yOffset + 13);
+    doc.text(`Present (${pay.scheduledWorkingDays || 10}d cutoff):`, 20, yOffset + 13);
     doc.text("Late:", 70, yOffset + 13);
     doc.text("Conv. Absent:", 120, yOffset + 13);
     doc.text("Actual Absent:", 165, yOffset + 13);
@@ -4756,6 +4809,43 @@ Official electronic payroll notification. Printable payslip statement is accessi
                     }`}
                   >
                     {sf.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-bold font-mono uppercase text-zinc-500 dark:text-zinc-400 mr-1">
+                Cutoff Workdays:
+              </span>
+              {([
+                { days: 10, label: "10d (Std)" },
+                { days: 11, label: "11d" },
+                { days: 12, label: "12d" },
+                { days: 0, label: "Auto Shift" }
+              ] as { days: number; label: string }[]).map((opt) => {
+                const effectivePeriodDays =
+                  typeof selectedPeriodObj.workingDaysPerCutoff === "number"
+                    ? selectedPeriodObj.workingDaysPerCutoff
+                    : (settings?.standardWorkingDaysPerCutoff ?? 10);
+                const isActive = effectivePeriodDays === opt.days;
+                return (
+                  <button
+                    key={opt.days}
+                    type="button"
+                    onClick={() => toggleCutoffWorkingDays(opt.days)}
+                    title={
+                      opt.days === 0
+                        ? "Auto-count every scheduled Mon–Fri / Mon–Sat day in cutoff range"
+                        : `Set expected working days for this cutoff to ${opt.days} days`
+                    }
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      isActive
+                        ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                        : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                    }`}
+                  >
+                    {opt.label}
                   </button>
                 );
               })}
@@ -6167,14 +6257,52 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">VOUCHER RELEASE DATE</label>
-                <input
-                  type="date"
-                  value={periodRelease}
-                  onChange={(e) => setPeriodRelease(e.target.value)}
-                  className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg focus:outline-none dark:text-zinc-50"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">VOUCHER RELEASE DATE</label>
+                  <input
+                    type="date"
+                    value={periodRelease}
+                    onChange={(e) => setPeriodRelease(e.target.value)}
+                    className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg focus:outline-none dark:text-zinc-50"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 font-mono uppercase">WORKING DAYS IN CUTOFF</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min="0"
+                      max="31"
+                      value={periodWorkingDaysPerCutoff}
+                      onChange={(e) => setPeriodWorkingDaysPerCutoff(Math.max(0, Number(e.target.value)))}
+                      className="w-20 text-xs px-2.5 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg focus:outline-none dark:text-zinc-50 font-mono font-bold"
+                      title="Standard working days per cutoff (default 10; set 0 for Auto from shift calendar)"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setPeriodWorkingDaysPerCutoff(10)}
+                      className={`px-2 py-2 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                        periodWorkingDaysPerCutoff === 10
+                          ? "bg-emerald-600 text-white border-emerald-600"
+                          : "bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                      }`}
+                    >
+                      10d Std
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPeriodWorkingDaysPerCutoff(0)}
+                      className={`px-2 py-2 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                        periodWorkingDaysPerCutoff === 0
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : "bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                      }`}
+                    >
+                      Auto
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Shift & Payment Calculation Rules */}
@@ -6624,7 +6752,12 @@ Official electronic payroll notification. Printable payslip statement is accessi
               
               {/* Attendance Summary */}
               <div className="space-y-2 text-xs bg-zinc-50 dark:bg-zinc-900/50 p-3 rounded-lg border border-zinc-100 dark:border-zinc-800">
-                <p className="text-[10px] font-bold text-zinc-450 uppercase mb-2">Attendance Summary</p>
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-[10px] font-bold text-zinc-450 uppercase">Attendance Summary</p>
+                  <span className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                    Cutoff Workdays: <strong className="text-zinc-800 dark:text-zinc-200">{selectedPayslip.scheduledWorkingDays || 10}</strong>
+                  </span>
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-y-2 gap-x-4">
                   <div className="flex justify-between">
                     <span className="text-zinc-500 dark:text-zinc-400">Present</span>
@@ -6869,6 +7002,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 workHourStart={settings.workHourStart}
                 workHourEnd={settings.workHourEnd}
                 dstOffset={settings.dstOffset}
+                settings={settings}
                 onRefresh={onRefresh}
               />
             </div>

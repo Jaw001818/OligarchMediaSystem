@@ -100,6 +100,9 @@ export default function SettingsPanel({
   const [morningWorkHourEnd, setMorningWorkHourEnd] = useState(settings.morningWorkHourEnd || "15:00");
   const [morningDefaultDivisor, setMorningDefaultDivisor] = useState<number>(settings.morningDefaultDivisor || 20);
   const [eveningDefaultDivisor, setEveningDefaultDivisor] = useState<number>(settings.eveningDefaultDivisor || 22);
+  const [standardWorkingDaysPerCutoff, setStandardWorkingDaysPerCutoff] = useState<number>(
+    settings.standardWorkingDaysPerCutoff ?? 10
+  );
   const [defaultPaymentBasis, setDefaultPaymentBasis] = useState<PaymentBasis>(settings.defaultPaymentBasis || "prorated_hours");
   const [currency, setCurrency] = useState(settings.currency || "₱");
   const [dstOffset, setDstOffset] = useState<number>(settings.dstOffset ?? 0);
@@ -228,6 +231,7 @@ export default function SettingsPanel({
         morningWorkHourEnd,
         morningDefaultDivisor,
         eveningDefaultDivisor,
+        standardWorkingDaysPerCutoff,
         defaultPaymentBasis,
         currency,
         smtpHost,
@@ -281,6 +285,7 @@ export default function SettingsPanel({
         morningWorkHourEnd,
         morningDefaultDivisor,
         eveningDefaultDivisor,
+        standardWorkingDaysPerCutoff,
         defaultPaymentBasis,
         gracePeriodMinutes: 0,
         currency
@@ -357,6 +362,7 @@ export default function SettingsPanel({
         morningWorkHourEnd: mEnd,
         morningDefaultDivisor,
         eveningDefaultDivisor,
+        standardWorkingDaysPerCutoff,
         defaultPaymentBasis
       }, { merge: true });
 
@@ -451,6 +457,12 @@ export default function SettingsPanel({
             workHourEnd,
             breakStart,
             breakEnd,
+            morningWorkHourStart,
+            morningWorkHourEnd,
+            morningDefaultDivisor,
+            eveningDefaultDivisor,
+            standardWorkingDaysPerCutoff,
+            defaultPaymentBasis,
             currency,
             smtpHost,
             smtpPort,
@@ -693,6 +705,7 @@ export default function SettingsPanel({
           morningWorkHourEnd,
           morningDefaultDivisor,
           eveningDefaultDivisor,
+          standardWorkingDaysPerCutoff,
           defaultPaymentBasis,
           currency,
           dstOffset,
@@ -1029,6 +1042,7 @@ export default function SettingsPanel({
           if (payload.settings.morningWorkHourEnd) setMorningWorkHourEnd(payload.settings.morningWorkHourEnd);
           if (payload.settings.morningDefaultDivisor !== undefined) setMorningDefaultDivisor(payload.settings.morningDefaultDivisor);
           if (payload.settings.eveningDefaultDivisor !== undefined) setEveningDefaultDivisor(payload.settings.eveningDefaultDivisor);
+          if (payload.settings.standardWorkingDaysPerCutoff !== undefined) setStandardWorkingDaysPerCutoff(payload.settings.standardWorkingDaysPerCutoff);
           if (payload.settings.defaultPaymentBasis) setDefaultPaymentBasis(payload.settings.defaultPaymentBasis);
           if (payload.settings.currency) setCurrency(payload.settings.currency);
           if (payload.settings.dstOffset !== undefined) setDstOffset(payload.settings.dstOffset);
@@ -1154,6 +1168,7 @@ export default function SettingsPanel({
             morningWorkHourEnd: "15:00",
             morningDefaultDivisor: 20,
             eveningDefaultDivisor: 22,
+            standardWorkingDaysPerCutoff: 10,
             defaultPaymentBasis: "prorated_hours" as PaymentBasis,
             currency: "₱",
             dstOffset: 0,
@@ -1195,6 +1210,7 @@ export default function SettingsPanel({
           setMorningWorkHourEnd(defaultSettings.morningWorkHourEnd);
           setMorningDefaultDivisor(defaultSettings.morningDefaultDivisor);
           setEveningDefaultDivisor(defaultSettings.eveningDefaultDivisor);
+          setStandardWorkingDaysPerCutoff(defaultSettings.standardWorkingDaysPerCutoff);
           setDefaultPaymentBasis(defaultSettings.defaultPaymentBasis);
           setCurrency(defaultSettings.currency);
           setDstOffset(0);
@@ -1513,7 +1529,7 @@ export default function SettingsPanel({
             </div>
           </div>
           
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-5">
             <div className="space-y-1">
               <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase font-semibold">Late Threshold Before 1 Absent</label>
               <input
@@ -1534,6 +1550,19 @@ export default function SettingsPanel({
                 value={gracePeriodMinutes}
                 onChange={(e) => setGracePeriodMinutes(Number(e.target.value))}
                 className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none focus:ring-1 focus:ring-blue-550 dark:text-zinc-50 font-mono font-bold"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 font-mono uppercase font-semibold">Working Days / Cutoff (0 = Auto)</label>
+              <input
+                type="number"
+                required
+                min="0"
+                max="31"
+                value={standardWorkingDaysPerCutoff}
+                onChange={(e) => setStandardWorkingDaysPerCutoff(Math.max(0, Number(e.target.value)))}
+                className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none focus:ring-1 focus:ring-emerald-500 dark:text-zinc-50 font-mono font-bold"
+                title="Standard working days expected per cutoff (default 10; set 0 to count all Mon-Fri/Mon-Sat dates in cutoff range)"
               />
             </div>
             <div className="space-y-1">

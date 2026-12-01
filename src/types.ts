@@ -281,6 +281,7 @@ export interface PayrollPeriod {
   traineeAllowanceMode?: "cutoff_half" | "full_monthly" | "advanced";
   traineeDefaultAdvanceAmount?: number;
   traineeCustomPayouts?: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }>;
+  workingDaysPerCutoff?: number; // Standard working days per cutoff (e.g. 10; 0 = auto from shift calendar)
   payrollNotes?: string;
 }
 
@@ -325,6 +326,7 @@ export interface AppSettings {
   morningWorkHourEnd?: string; // e.g. "15:00" or "18:00"
   morningDefaultDivisor?: number; // default 20 (Mon-Fri)
   eveningDefaultDivisor?: number; // default 26 (Mon-Sat) or 22
+  standardWorkingDaysPerCutoff?: number; // default 10 working days per cutoff (0 = auto from shift calendar)
   defaultPaymentBasis?: PaymentBasis;
 }
 
