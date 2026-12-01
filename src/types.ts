@@ -1,5 +1,10 @@
 export type EmployeePresenceStatus = "active" | "meeting" | "break" | "focus";
 
+export type ShiftGroup = "morning" | "evening" | "custom";
+export type PaymentBasis = "prorated_hours" | "daily_rate" | "fixed_cutoff";
+
+export type TraineePayoutOption = "full" | "half" | "advanced";
+
 export interface Employee {
   id?: string;
   employeeNumber: string;
@@ -26,6 +31,9 @@ export interface Employee {
   trainingExtended?: boolean;
   trainingExtensionReason?: string;
   trainingGraduatedDate?: string;
+  traineePayoutOption?: TraineePayoutOption;
+  traineeAdvancedAmount?: number;
+  traineeAdvanceNote?: string;
   dateHired: string;
   isAdmin?: boolean;
   pin?: string;
@@ -33,12 +41,16 @@ export interface Employee {
   presenceNote?: string;
   presenceUpdatedAt?: number;
   updatedAt?: string | number;
-  // Individual Work Schedule fields
+  // Individual Work Schedule & Payment Basis fields
+  shiftGroup?: ShiftGroup;
+  workingDaysPerMonth?: number; // e.g. 20 or 22 for Morning (Mon-Fri), 26 for Evening (Mon-Sat)
+  respectExplicitHours?: boolean; // Prevents silent auto-DST rewriting of explicitly configured 9PM-6AM / 10PM-7AM shifts
+  paymentBasis?: PaymentBasis; // Optional per-employee override
   scheduleType?: "default" | "custom" | "weekly";
-  workHourStart?: string; // e.g. "21:00", "23:00", "08:00"
-  workHourEnd?: string;   // e.g. "06:00", "08:00", "17:00"
+  workHourStart?: string; // e.g. "06:00", "09:00", "21:00", "22:00"
+  workHourEnd?: string;   // e.g. "15:00", "18:00", "06:00", "07:00"
   requiredHours?: number; // default 8
-  scheduleNotes?: string; // e.g. "Night Shift B"
+  scheduleNotes?: string; // e.g. "Morning Shift (6AM-3PM)" or "Evening Shift (10PM-7AM)"
   // Per-Day Weekly Schedule & Real-time Override
   weeklySchedule?: Partial<Record<DayOfWeek, DaySchedule>>;
   scheduleOverride?: ScheduleOverride | null;
@@ -108,6 +120,7 @@ export interface Attendance {
   shiftStart?: string;
   shiftEnd?: string;
   requiredHours?: number;
+  isNightShiftAssignment?: boolean; // Explicit flag when a morning-shift employee is sent to work night shift
   companyNightShiftHours?: number; // Company Night-Shift Credit (up to 8h for full night shift, proportional for incomplete)
   statutoryNightDiffHours?: number; // Statutory Art. 86 hours (strictly 10 PM - 6 AM)
   effectiveWorkStart?: string;
@@ -184,7 +197,14 @@ export interface Payroll {
   allowanceAdjustmentMethod?: "Full" | "Removed";
   thirteenthMonthPay?: number;
   finalSalary: number;
+  shiftGroup?: ShiftGroup;
+  shiftScheduleLabel?: string;
+  paymentBasis?: PaymentBasis;
+  scheduledWorkingDays?: number;
   isTrainingPayroll?: boolean;
+  traineePayoutOption?: TraineePayoutOption;
+  traineeAlreadyAdvanced?: number;
+  traineeAdvanceNote?: string;
   status: PayrollStatus;
   generatedAt: string;
 }
@@ -253,6 +273,15 @@ export interface PayrollPeriod {
   nightShiftPolicy?: "company_full_shift" | "statutory_only"; // default "company_full_shift" (up to 8h credit for qualifying night shifts)
   nightDiffRate?: number; // default 0.10 (10%)
   otRateMultiplier?: number; // default 1.25 (125%)
+  cutoffScope?: "all" | "trainees_only" | "custom";
+  shiftFilter?: "all" | "morning" | "evening";
+  paymentBasis?: PaymentBasis;
+  targetEmployeeIds?: string[];
+  isAdvancePayroll?: boolean;
+  traineeAllowanceMode?: "cutoff_half" | "full_monthly" | "advanced";
+  traineeDefaultAdvanceAmount?: number;
+  traineeCustomPayouts?: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }>;
+  payrollNotes?: string;
 }
 
 export interface SystemNotification {
@@ -292,6 +321,11 @@ export interface AppSettings {
   emailProvider?: "brevo" | "smtp" | "google_oauth" | "resend";
   brevoApiKey?: string;
   resendApiKey?: string;
+  morningWorkHourStart?: string; // e.g. "06:00" or "09:00"
+  morningWorkHourEnd?: string; // e.g. "15:00" or "18:00"
+  morningDefaultDivisor?: number; // default 20 (Mon-Fri)
+  eveningDefaultDivisor?: number; // default 26 (Mon-Sat) or 22
+  defaultPaymentBasis?: PaymentBasis;
 }
 
 export interface AuditLog {

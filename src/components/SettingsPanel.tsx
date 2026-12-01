@@ -1,4 +1,4 @@
-import { getBusinessDate, generateMockEmployees, sendEmailViaBrevo } from "../utils";
+import { getBusinessDate, generateMockEmployees, sendEmailViaBrevo, createMorningWeeklySchedule, isMorningShift } from "../utils";
 import React, { useState, useRef } from "react";
 import { 
   db, 
@@ -26,7 +26,8 @@ import {
   Payroll, 
   CashAdvance, 
   BossDebt, 
-  NoWorkDay 
+  NoWorkDay,
+  PaymentBasis
 } from "../types";
 import { 
   Key,
@@ -95,6 +96,11 @@ export default function SettingsPanel({
   const [workHourEnd, setWorkHourEnd] = useState(settings.workHourEnd || "07:00");
   const [breakStart, setBreakStart] = useState(settings.breakStart || "03:00");
   const [breakEnd, setBreakEnd] = useState(settings.breakEnd || "04:00");
+  const [morningWorkHourStart, setMorningWorkHourStart] = useState(settings.morningWorkHourStart || "06:00");
+  const [morningWorkHourEnd, setMorningWorkHourEnd] = useState(settings.morningWorkHourEnd || "15:00");
+  const [morningDefaultDivisor, setMorningDefaultDivisor] = useState<number>(settings.morningDefaultDivisor || 20);
+  const [eveningDefaultDivisor, setEveningDefaultDivisor] = useState<number>(settings.eveningDefaultDivisor || 22);
+  const [defaultPaymentBasis, setDefaultPaymentBasis] = useState<PaymentBasis>(settings.defaultPaymentBasis || "prorated_hours");
   const [currency, setCurrency] = useState(settings.currency || "₱");
   const [dstOffset, setDstOffset] = useState<number>(settings.dstOffset ?? 0);
   const [lateToAbsentCount, setLateToAbsentCount] = useState<number>(settings.lateToAbsentCount || 3);
@@ -218,6 +224,11 @@ export default function SettingsPanel({
         workHourEnd,
         breakStart,
         breakEnd,
+        morningWorkHourStart,
+        morningWorkHourEnd,
+        morningDefaultDivisor,
+        eveningDefaultDivisor,
+        defaultPaymentBasis,
         currency,
         smtpHost,
         smtpPort,
@@ -253,7 +264,7 @@ export default function SettingsPanel({
     }
   };
 
-  // Daylight Saving Time quick-switch handler
+  // Daylight Saving Time quick-switch handler (Evening Shift Mon-Sat only; protects Morning & custom staff)
   const handleApplyDstToAllEmployees = async (shiftStart: string, shiftEnd: string, bStart: string, bEnd: string) => {
     try {
       setSaving(true);
@@ -266,6 +277,11 @@ export default function SettingsPanel({
         workHourEnd: shiftEnd,
         breakStart: bStart,
         breakEnd: bEnd,
+        morningWorkHourStart,
+        morningWorkHourEnd,
+        morningDefaultDivisor,
+        eveningDefaultDivisor,
+        defaultPaymentBasis,
         gracePeriodMinutes: 0,
         currency
       }, { merge: true });
@@ -277,11 +293,21 @@ export default function SettingsPanel({
       setBreakEnd(bEnd);
       setGracePeriodMinutes(0);
 
-      // 3. Update all employee profiles in Firestore
+      // 3. Update ONLY Evening Shift employee profiles (skip Morning Shift and respectExplicitHours)
       const empSnap = await getDocs(collection(db, "employees"));
+      let updatedCount = 0;
+      let skippedCount = 0;
       for (const d of empSnap.docs) {
         const data = d.data();
+        const isMorningStaff =
+          data.shiftGroup === "morning" ||
+          (!data.shiftGroup && isMorningShift(data.workHourStart, data.workHourEnd));
+        if (isMorningStaff || data.respectExplicitHours) {
+          skippedCount++;
+          continue;
+        }
         const newFields: any = {
+          shiftGroup: "evening",
           workHourStart: shiftStart,
           workHourEnd: shiftEnd
         };
@@ -293,28 +319,84 @@ export default function SettingsPanel({
                 ...newWeekly[day],
                 workHourStart: shiftStart,
                 workHourEnd: shiftEnd,
-                notes: shiftStart === "22:00" ? "DST Night Shift (10PM–7AM, Break 3AM)" : "Standard Night Shift (9PM–6AM, Break 2AM)"
+                notes: shiftStart === "22:00" ? "Evening Shift DST (10PM–7AM, Break 3AM)" : "Evening Shift (9PM–6AM, Break 2AM)"
               };
             }
           }
           newFields.weeklySchedule = newWeekly;
         }
         await updateDoc(doc(db, "employees", d.id), newFields);
+        updatedCount++;
       }
 
       // 4. Audit log
       await addDoc(collection(db, "audit_logs"), {
         user: "Admin",
-        action: "Adjusted Shift Schedule",
-        details: `Set company schedule to ${shiftStart} - ${shiftEnd} (Break: ${bStart} - ${bEnd}) and synchronized all ${empSnap.size} employee profiles.`,
+        action: "Adjusted Evening Shift Schedule",
+        details: `Set Evening Shift schedule to ${shiftStart} - ${shiftEnd} (Break: ${bStart} - ${bEnd}). Synchronized ${updatedCount} Evening staff (${skippedCount} Morning/custom staff untouched).`,
         timestamp: new Date().toISOString()
       });
 
-      triggerToast(`Schedule switched to ${shiftStart === "22:00" ? "Daylight Saving Time (10:00 PM – 7:00 AM, Break 3:00 AM)" : "Standard Night Shift (9:00 PM – 6:00 AM, Break 2:00 AM)"} and synchronized across all staff!`);
+      triggerToast(`Evening schedule switched to ${shiftStart === "22:00" ? "10:00 PM – 7:00 AM (DST)" : "9:00 PM – 6:00 AM (Standard)"} for ${updatedCount} Evening staff (${skippedCount} Morning/custom preserved)!`);
       onRefresh();
     } catch (err: any) {
       console.error("Error applying shift:", err);
       triggerToast("Failed to apply shift: " + (err.message || String(err)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Quick preset handler for Morning Shift staff (Mon-Fri; protects Evening & custom staff)
+  const handleApplyMorningPresetToMorningEmployees = async (mStart: string, mEnd: string) => {
+    try {
+      setSaving(true);
+      await setDoc(doc(db, "settings", "general"), {
+        ...settings,
+        morningWorkHourStart: mStart,
+        morningWorkHourEnd: mEnd,
+        morningDefaultDivisor,
+        eveningDefaultDivisor,
+        defaultPaymentBasis
+      }, { merge: true });
+
+      setMorningWorkHourStart(mStart);
+      setMorningWorkHourEnd(mEnd);
+
+      const empSnap = await getDocs(collection(db, "employees"));
+      let updatedCount = 0;
+      for (const d of empSnap.docs) {
+        const data = d.data();
+        const isMorningStaff =
+          data.shiftGroup === "morning" ||
+          (!data.shiftGroup && isMorningShift(data.workHourStart, data.workHourEnd));
+        if (!isMorningStaff || data.respectExplicitHours) continue;
+
+        await updateDoc(doc(db, "employees", d.id), {
+          shiftGroup: "morning",
+          workHourStart: mStart,
+          workHourEnd: mEnd,
+          weeklySchedule: createMorningWeeklySchedule(
+            mStart,
+            mEnd,
+            `Morning Shift (${mStart}–${mEnd}, Mon–Fri)`
+          )
+        });
+        updatedCount++;
+      }
+
+      await addDoc(collection(db, "audit_logs"), {
+        user: "Admin",
+        action: "Adjusted Morning Shift Schedule",
+        details: `Set Morning Shift default to ${mStart} - ${mEnd} (Mon–Fri) and updated ${updatedCount} Morning Shift staff.`,
+        timestamp: new Date().toISOString()
+      });
+
+      triggerToast(`Morning Shift preset saved (${mStart === "06:00" ? "6:00 AM – 3:00 PM" : mStart === "09:00" ? "9:00 AM – 6:00 PM" : `${mStart}–${mEnd}`}, Mon–Fri) for ${updatedCount} Morning staff!`);
+      onRefresh();
+    } catch (err: any) {
+      console.error("Error applying morning preset:", err);
+      triggerToast("Failed to apply morning preset: " + (err.message || String(err)));
     } finally {
       setSaving(false);
     }
@@ -607,6 +689,11 @@ export default function SettingsPanel({
           workHourEnd,
           breakStart,
           breakEnd,
+          morningWorkHourStart,
+          morningWorkHourEnd,
+          morningDefaultDivisor,
+          eveningDefaultDivisor,
+          defaultPaymentBasis,
           currency,
           dstOffset,
           lateToAbsentCount,
@@ -938,6 +1025,11 @@ export default function SettingsPanel({
           if (payload.settings.workHourEnd) setWorkHourEnd(payload.settings.workHourEnd);
           if (payload.settings.breakStart) setBreakStart(payload.settings.breakStart);
           if (payload.settings.breakEnd) setBreakEnd(payload.settings.breakEnd);
+          if (payload.settings.morningWorkHourStart) setMorningWorkHourStart(payload.settings.morningWorkHourStart);
+          if (payload.settings.morningWorkHourEnd) setMorningWorkHourEnd(payload.settings.morningWorkHourEnd);
+          if (payload.settings.morningDefaultDivisor !== undefined) setMorningDefaultDivisor(payload.settings.morningDefaultDivisor);
+          if (payload.settings.eveningDefaultDivisor !== undefined) setEveningDefaultDivisor(payload.settings.eveningDefaultDivisor);
+          if (payload.settings.defaultPaymentBasis) setDefaultPaymentBasis(payload.settings.defaultPaymentBasis);
           if (payload.settings.currency) setCurrency(payload.settings.currency);
           if (payload.settings.dstOffset !== undefined) setDstOffset(payload.settings.dstOffset);
           if (payload.settings.lateToAbsentCount !== undefined) setLateToAbsentCount(payload.settings.lateToAbsentCount);
@@ -1058,6 +1150,11 @@ export default function SettingsPanel({
             workHourEnd: "06:00",
             breakStart: "02:00",
             breakEnd: "03:00",
+            morningWorkHourStart: "06:00",
+            morningWorkHourEnd: "15:00",
+            morningDefaultDivisor: 20,
+            eveningDefaultDivisor: 22,
+            defaultPaymentBasis: "prorated_hours" as PaymentBasis,
             currency: "₱",
             dstOffset: 0,
             lateToAbsentCount: 3,
@@ -1094,6 +1191,11 @@ export default function SettingsPanel({
           setWorkHourEnd(defaultSettings.workHourEnd);
           setBreakStart(defaultSettings.breakStart);
           setBreakEnd(defaultSettings.breakEnd);
+          setMorningWorkHourStart(defaultSettings.morningWorkHourStart);
+          setMorningWorkHourEnd(defaultSettings.morningWorkHourEnd);
+          setMorningDefaultDivisor(defaultSettings.morningDefaultDivisor);
+          setEveningDefaultDivisor(defaultSettings.eveningDefaultDivisor);
+          setDefaultPaymentBasis(defaultSettings.defaultPaymentBasis);
           setCurrency(defaultSettings.currency);
           setDstOffset(0);
           setLateToAbsentCount(3);
@@ -1171,7 +1273,7 @@ export default function SettingsPanel({
             </div>
 
             <p className="text-[11px] text-zinc-600 dark:text-zinc-300">
-              Easily toggle between summer Daylight Saving Time (DST) and Standard shift. Selecting a preset updates the corporate rules and synchronizes all staff schedules with 1 click.
+              Toggle between Evening Shift DST (Mon–Sat: 10PM–7AM or 9PM–6AM) and Morning Shift defaults (Mon–Fri: 6AM–3PM or 9AM–6PM). Evening DST presets only update Evening staff and safely preserve Morning &amp; custom schedules.
             </p>
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1184,10 +1286,10 @@ export default function SettingsPanel({
                     ? "bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-400/50"
                     : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700"
                 }`}
-                title="Switch company & all 11 staff to 10:00 PM – 7:00 AM with meal break at 3:00 AM"
+                title="Switch Evening Shift staff to 10:00 PM – 7:00 AM (Mon–Sat) with meal break at 3:00 AM"
               >
-                <Sun className="w-3.5 h-3.5 text-amber-950 dark:text-amber-400" />
-                <span>☀️ Activate DST (10PM–7AM, Break 3AM)</span>
+                <Moon className="w-3.5 h-3.5 text-amber-950 dark:text-amber-300" />
+                <span>🌙 Evening DST (10PM–7AM Mon–Sat, Break 3AM)</span>
               </button>
 
               <button
@@ -1199,10 +1301,45 @@ export default function SettingsPanel({
                     ? "bg-blue-600 hover:bg-blue-500 text-white ring-2 ring-blue-400/50"
                     : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700"
                 }`}
-                title="Switch company & all 11 staff to 9:00 PM – 6:00 AM with meal break at 2:00 AM"
+                title="Switch Evening Shift staff to 9:00 PM – 6:00 AM (Mon–Sat) with meal break at 2:00 AM"
               >
                 <Moon className="w-3.5 h-3.5 text-blue-300" />
-                <span>🌙 Standard Shift (9PM–6AM, Break 2AM)</span>
+                <span>🌙 Evening Standard (9PM–6AM Mon–Sat, Break 2AM)</span>
+              </button>
+            </div>
+
+            <div className="pt-2 border-t border-amber-500/20 flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-mono font-bold uppercase text-amber-700 dark:text-amber-300 mr-1">
+                Morning Presets (Mon–Fri):
+              </span>
+              <button
+                type="button"
+                onClick={() => handleApplyMorningPresetToMorningEmployees("06:00", "15:00")}
+                disabled={saving}
+                className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer ${
+                  morningWorkHourStart === "06:00" && morningWorkHourEnd === "15:00"
+                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-400/50"
+                    : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700"
+                }`}
+                title="Set Morning Shift default to 6:00 AM – 3:00 PM (Mon–Fri, Break 10:00–11:00 AM)"
+              >
+                <Sun className="w-3.5 h-3.5" />
+                <span>☀️ Morning (6AM–3PM Mon–Fri, Break 10AM)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleApplyMorningPresetToMorningEmployees("09:00", "18:00")}
+                disabled={saving}
+                className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer ${
+                  morningWorkHourStart === "09:00" && morningWorkHourEnd === "18:00"
+                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-400/50"
+                    : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700"
+                }`}
+                title="Set Morning Shift default to 9:00 AM – 6:00 PM (Mon–Fri, Break 1:00–2:00 PM)"
+              >
+                <Sun className="w-3.5 h-3.5" />
+                <span>☀️ Morning (9AM–6PM Mon–Fri, Break 1PM)</span>
               </button>
             </div>
           </div>
@@ -1221,7 +1358,7 @@ export default function SettingsPanel({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Work Shift Start</label>
+              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Evening Shift Start (Mon–Sat)</label>
               <input
                 type="time"
                 required
@@ -1232,7 +1369,7 @@ export default function SettingsPanel({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Work Shift End</label>
+              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Evening Shift End (Next Day)</label>
               <input
                 type="time"
                 required
@@ -1243,7 +1380,7 @@ export default function SettingsPanel({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Break Time Start</label>
+              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Evening Break Start</label>
               <input
                 type="time"
                 required
@@ -1254,13 +1391,35 @@ export default function SettingsPanel({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Break Time End</label>
+              <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Evening Break End</label>
               <input
                 type="time"
                 required
                 value={breakEnd}
                 onChange={(e) => setBreakEnd(e.target.value)}
                 className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none focus:ring-1 focus:ring-blue-550 dark:text-zinc-50"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-amber-600 dark:text-amber-400 font-mono uppercase">Morning Shift Start (Mon–Fri)</label>
+              <input
+                type="time"
+                required
+                value={morningWorkHourStart}
+                onChange={(e) => setMorningWorkHourStart(e.target.value)}
+                className="w-full text-xs px-3 py-2 bg-amber-50/40 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-800/60 rounded-lg outline-none focus:ring-1 focus:ring-amber-500 dark:text-zinc-50"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-amber-600 dark:text-amber-400 font-mono uppercase">Morning Shift End (Mon–Fri)</label>
+              <input
+                type="time"
+                required
+                value={morningWorkHourEnd}
+                onChange={(e) => setMorningWorkHourEnd(e.target.value)}
+                className="w-full text-xs px-3 py-2 bg-amber-50/40 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-800/60 rounded-lg outline-none focus:ring-1 focus:ring-amber-500 dark:text-zinc-50"
               />
             </div>
 
@@ -1354,7 +1513,7 @@ export default function SettingsPanel({
             </div>
           </div>
           
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 mb-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-5">
             <div className="space-y-1">
               <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase font-semibold">Late Threshold Before 1 Absent</label>
               <input
@@ -1376,6 +1535,44 @@ export default function SettingsPanel({
                 onChange={(e) => setGracePeriodMinutes(Number(e.target.value))}
                 className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none focus:ring-1 focus:ring-blue-550 dark:text-zinc-50 font-mono font-bold"
               />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-amber-600 dark:text-amber-400 font-mono uppercase font-semibold">Morning Working Days/Mo</label>
+              <input
+                type="number"
+                required
+                min="1"
+                max="31"
+                value={morningDefaultDivisor}
+                onChange={(e) => setMorningDefaultDivisor(Math.max(1, Number(e.target.value)))}
+                className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none focus:ring-1 focus:ring-amber-500 dark:text-zinc-50 font-mono font-bold"
+                title="Default monthly working days divisor for Morning Mon-Fri staff (e.g. 20 or 22)"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 font-mono uppercase font-semibold">Evening Working Days/Mo</label>
+              <input
+                type="number"
+                required
+                min="1"
+                max="31"
+                value={eveningDefaultDivisor}
+                onChange={(e) => setEveningDefaultDivisor(Math.max(1, Number(e.target.value)))}
+                className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none focus:ring-1 focus:ring-indigo-500 dark:text-zinc-50 font-mono font-bold"
+                title="Default monthly working days divisor for Evening Mon-Sat staff (e.g. 22 or 26)"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-blue-600 dark:text-blue-400 font-mono uppercase font-semibold">Default Payment Mode</label>
+              <select
+                value={defaultPaymentBasis}
+                onChange={(e) => setDefaultPaymentBasis(e.target.value as PaymentBasis)}
+                className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg outline-none dark:text-zinc-100 font-mono font-bold"
+              >
+                <option value="prorated_hours">Prorated Hours (Hrs × Rate)</option>
+                <option value="daily_rate">Daily Rate (Days × Daily)</option>
+                <option value="fixed_cutoff">Fixed Semi-Monthly (−Abs/Late)</option>
+              </select>
             </div>
           </div>
 

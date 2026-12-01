@@ -1,4 +1,4 @@
-import { Employee, Attendance, DayOfWeek, DaySchedule, WeeklySchedule, ScheduleOverride, EffectiveSchedule, SalaryRateRecord } from "./types";
+import { Employee, Attendance, DayOfWeek, DaySchedule, WeeklySchedule, ScheduleOverride, EffectiveSchedule, SalaryRateRecord, ShiftGroup } from "./types";
 import { OFFICIAL_JOEMARIE_PANGAN, OFFICIAL_STAFF_ROSTER } from "@/officialStaffBackup";
 
 export const generateMockEmployees = (): Employee[] => {
@@ -1202,18 +1202,243 @@ export function getManilaDateString(dateObj: Date = new Date()): string {
   }).format(dateObj);
 }
 
-export function getBusinessDate(dateObj: Date = new Date()): string {
-  const m = getManilaDate(dateObj);
-  // For the standard 22:00-07:00 (or 21:00-06:00) night shift:
-  // Any time before 12:00 PM (noon) in Asia/Manila belongs to the previous calendar day's business cycle.
-  if (m.getHours() < 12) {
-    m.setDate(m.getDate() - 1);
+export function parseScheduleTimeToMinutes(tStr?: string | null): number | null {
+  if (!tStr || typeof tStr !== "string" || !tStr.trim()) return null;
+  const cleanStr = tStr.trim();
+  const isPM = /pm/i.test(cleanStr);
+  const isAM = /am/i.test(cleanStr);
+  const timeOnly = cleanStr.replace(/[^\d:]/g, "");
+  if (!timeOnly || !timeOnly.includes(":")) return null;
+  const parts = timeOnly.split(":").map(Number);
+  let h = parts[0] || 0;
+  const m = parts[1] || 0;
+  if (h === 24) h = 0;
+  if (isPM && h < 12) h += 12;
+  if (isAM && h === 12) h = 0;
+  return h * 60 + m;
+}
+
+export function isOvernightShift(shiftStart?: string | null, shiftEnd?: string | null): boolean {
+  const startMins = parseScheduleTimeToMinutes(shiftStart);
+  const endMins = parseScheduleTimeToMinutes(shiftEnd);
+  if (startMins !== null && endMins !== null) {
+    if (endMins <= startMins) return true;
   }
-  return [
-    m.getFullYear(),
-    String(m.getMonth() + 1).padStart(2, '0'),
-    String(m.getDate()).padStart(2, '0')
-  ].join('-');
+  if (startMins !== null) {
+    if (startMins >= 19 * 60 || startMins <= 2 * 60) return true;
+  }
+  return false;
+}
+
+export function isMorningShift(shiftStart?: string | null, shiftEnd?: string | null): boolean {
+  if (isOvernightShift(shiftStart, shiftEnd)) return false;
+  const startMins = parseScheduleTimeToMinutes(shiftStart);
+  if (startMins === null) return false;
+  return startMins >= 4 * 60 && startMins < 16 * 60;
+}
+
+export function getSafeMorningShiftDefaults(settings?: any | null): { start: string; end: string } {
+  const s = settings?.morningWorkHourStart;
+  const e = settings?.morningWorkHourEnd;
+  if (s && e && isMorningShift(s, e)) {
+    return { start: s, end: e };
+  }
+  return { start: "06:00", end: "15:00" };
+}
+
+export function cleanMorningWeeklySchedule(
+  weekly?: Partial<Record<DayOfWeek, DaySchedule>> | null,
+  fallbackStart?: string,
+  fallbackEnd?: string,
+  requiredHours = 8,
+  breakDuration = 60,
+  settings?: any | null
+): WeeklySchedule {
+  const safeDefs = getSafeMorningShiftDefaults(settings);
+  const resolvedStart = fallbackStart && isMorningShift(fallbackStart, fallbackEnd) ? fallbackStart : safeDefs.start;
+  const resolvedEnd = fallbackEnd && isMorningShift(fallbackStart, fallbackEnd) ? fallbackEnd : safeDefs.end;
+  const base = createMorningWeeklySchedule(
+    resolvedStart,
+    resolvedEnd,
+    `Morning Shift (${formatTo12Hour(resolvedStart)}–${formatTo12Hour(resolvedEnd)} · Mon–Fri)`,
+    requiredHours,
+    breakDuration
+  );
+  if (!weekly) return base;
+
+  const dayKeys: DayOfWeek[] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+  for (const dk of dayKeys) {
+    const cur = weekly[dk];
+    if (!cur) continue;
+    const isNightOrOvernight = isOvernightShift(cur.workHourStart, cur.workHourEnd) || !isMorningShift(cur.workHourStart, cur.workHourEnd);
+    const isWeekend = dk === "saturday" || dk === "sunday";
+    if (isNightOrOvernight) {
+      base[dk] = {
+        day: dk,
+        workHourStart: resolvedStart,
+        workHourEnd: resolvedEnd,
+        breakDurationMinutes: cur.breakDurationMinutes ?? breakDuration,
+        requiredHours: cur.requiredHours ?? requiredHours,
+        isRestDay: isWeekend ? true : !!cur.isRestDay,
+        notes: isWeekend ? "Rest Day" : `Morning Shift (${formatTo12Hour(resolvedStart)}–${formatTo12Hour(resolvedEnd)})`
+      };
+    } else {
+      base[dk] = {
+        ...cur,
+        day: dk,
+        workHourStart: cur.workHourStart,
+        workHourEnd: cur.workHourEnd,
+        breakDurationMinutes: cur.breakDurationMinutes ?? breakDuration,
+        requiredHours: cur.requiredHours ?? requiredHours,
+        isRestDay: !!cur.isRestDay
+      };
+    }
+  }
+  return base;
+}
+
+export function hasLeftoverNightShiftSchedule(
+  emp?: Partial<Employee> | null,
+  settings?: any | null,
+  todayStr?: string
+): boolean {
+  if (!emp) return false;
+  const isMorningGroup = emp.shiftGroup === "morning" || getEmployeeShiftGroup(emp, settings) === "morning";
+  if (!isMorningGroup) return false;
+
+  if (emp.workHourStart && emp.workHourEnd && isOvernightShift(emp.workHourStart, emp.workHourEnd)) {
+    return true;
+  }
+  if (emp.weeklySchedule) {
+    for (const dayKey of Object.keys(emp.weeklySchedule) as DayOfWeek[]) {
+      const ds = emp.weeklySchedule[dayKey];
+      if (ds && !ds.isRestDay && isOvernightShift(ds.workHourStart, ds.workHourEnd)) {
+        return true;
+      }
+      if ((dayKey === "saturday" || dayKey === "sunday") && ds && isOvernightShift(ds.workHourStart, ds.workHourEnd)) {
+        return true;
+      }
+    }
+  }
+  if (emp.scheduleOverride && isOvernightShift(emp.scheduleOverride.workHourStart, emp.scheduleOverride.workHourEnd)) {
+    const refToday = todayStr || getManilaDateString(new Date());
+    if (!emp.scheduleOverride.date || emp.scheduleOverride.date < refToday) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getDefaultBreakWindow(
+  shiftStart: string = "22:00",
+  shiftEnd: string = "07:00"
+): { breakStart: string; breakEnd: string } {
+  const startMins = parseScheduleTimeToMinutes(shiftStart) ?? 1320;
+  const overnight = isOvernightShift(shiftStart, shiftEnd);
+  const offsetHours = overnight || startMins >= 12 * 60 ? 5 : 4;
+  const breakStartMins = (startMins + offsetHours * 60) % 1440;
+  const breakEndMins = (breakStartMins + 60) % 1440;
+  const fmt = (mins: number) =>
+    `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+  return {
+    breakStart: fmt(breakStartMins),
+    breakEnd: fmt(breakEndMins),
+  };
+}
+
+export function getEmployeeShiftGroup(
+  emp?: Partial<Employee> | null,
+  settings?: any | null
+): ShiftGroup {
+  if (emp?.shiftGroup === "morning" || emp?.shiftGroup === "evening") {
+    return emp.shiftGroup;
+  }
+  // Infer from weekly schedule first (first active working day)
+  if (emp?.weeklySchedule) {
+    const orderedDays: DayOfWeek[] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    for (const d of orderedDays) {
+      const ds = emp.weeklySchedule[d];
+      if (ds && !ds.isRestDay && ds.workHourStart) {
+        return isMorningShift(ds.workHourStart, ds.workHourEnd) ? "morning" : "evening";
+      }
+    }
+  }
+  const refStart = emp?.workHourStart || settings?.workHourStart || "22:00";
+  const refEnd = emp?.workHourEnd || settings?.workHourEnd || "07:00";
+  return isMorningShift(refStart, refEnd) ? "morning" : "evening";
+}
+
+export function getBusinessDate(
+  dateObj: Date = new Date(),
+  empOrShift?: Partial<Employee> | { workHourStart?: string; workHourEnd?: string } | null,
+  settings?: any | null
+): string {
+  const m = getManilaDate(dateObj);
+  const manilaHour = m.getHours();
+  const formatDate = (dt: Date) =>
+    [
+      dt.getFullYear(),
+      String(dt.getMonth() + 1).padStart(2, "0"),
+      String(dt.getDate()).padStart(2, "0"),
+    ].join("-");
+
+  const todayCalendarStr = formatDate(m);
+
+  // If no specific employee/shift was provided, evaluate against company settings (night shift default rolls back <12:00 PM)
+  if (!empOrShift) {
+    const companyMorningOnly =
+      settings?.workHourStart &&
+      settings?.workHourEnd &&
+      isMorningShift(settings.workHourStart, settings.workHourEnd);
+    if (!companyMorningOnly && manilaHour < 12) {
+      m.setDate(m.getDate() - 1);
+    }
+    return formatDate(m);
+  }
+
+  // If a plain shift window { workHourStart, workHourEnd } is passed
+  if (!("employeeNumber" in empOrShift) && !("weeklySchedule" in empOrShift) && !("shiftGroup" in empOrShift)) {
+    const overnight = isOvernightShift(empOrShift.workHourStart, empOrShift.workHourEnd);
+    if (overnight && manilaHour < 12) {
+      m.setDate(m.getDate() - 1);
+    }
+    return formatDate(m);
+  }
+
+  const emp = empOrShift as Employee;
+  if (manilaHour < 12) {
+    const prevDateObj = new Date(m);
+    prevDateObj.setDate(prevDateObj.getDate() - 1);
+    const yesterdayCalendarStr = formatDate(prevDateObj);
+
+    const yesterdaySched = getEmployeeSchedule(emp, settings, yesterdayCalendarStr);
+    const todaySched = getEmployeeSchedule(emp, settings, todayCalendarStr);
+
+    // Example: Dec 1 10:00 PM -> Dec 2 7:00 AM belongs to Dec 1 if yesterday was a working overnight shift
+    if (!yesterdaySched.isRestDay && isOvernightShift(yesterdaySched.workHourStart, yesterdaySched.workHourEnd)) {
+      return yesterdayCalendarStr;
+    }
+
+    // Morning shift employees (e.g. 6:00 AM - 3:00 PM or 9:00 AM - 6:00 PM) NEVER roll back before noon
+    if (isMorningShift(todaySched.workHourStart, todaySched.workHourEnd) || getEmployeeShiftGroup(emp, settings) === "morning") {
+      return todayCalendarStr;
+    }
+
+    // Overnight shift fallback
+    if (isOvernightShift(todaySched.workHourStart, todaySched.workHourEnd)) {
+      return yesterdayCalendarStr;
+    }
+  }
+
+  return todayCalendarStr;
+}
+
+export function getBusinessDateForEmployee(
+  emp?: Employee | null,
+  settings?: any | null,
+  dateObj: Date = new Date()
+): string {
+  return getBusinessDate(dateObj, emp || undefined, settings);
 }
 
 export const DAYS_OF_WEEK: { key: DayOfWeek; label: string; short: string }[] = [
@@ -1255,21 +1480,52 @@ export function getDayOfWeekKey(dateInput: string | Date = new Date()): DayOfWee
   return map[dayNum] || "monday";
 }
 
+export function createMorningWeeklySchedule(
+  baseStart = "06:00",
+  baseEnd = "15:00",
+  notes = "Morning Shift (Mon–Fri)",
+  baseRequired = 8,
+  breakDuration = 60
+): WeeklySchedule {
+  return {
+    monday: { day: "monday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    tuesday: { day: "tuesday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    wednesday: { day: "wednesday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    thursday: { day: "thursday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    friday: { day: "friday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    saturday: { day: "saturday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: true, notes: "Rest Day" },
+    sunday: { day: "sunday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: true, notes: "Rest Day" },
+  };
+}
+
+export function createEveningWeeklySchedule(
+  baseStart = "22:00",
+  baseEnd = "07:00",
+  notes = "Evening Shift (Mon–Sat)",
+  baseRequired = 8,
+  breakDuration = 60
+): WeeklySchedule {
+  return {
+    monday: { day: "monday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    tuesday: { day: "tuesday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    wednesday: { day: "wednesday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    thursday: { day: "thursday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    friday: { day: "friday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    saturday: { day: "saturday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes },
+    sunday: { day: "sunday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: true, notes: "Rest Day" },
+  };
+}
+
 export function createDefaultWeeklySchedule(
   baseStart = "21:00",
   baseEnd = "06:00",
   baseRequired = 8,
   breakDuration = 60
 ): WeeklySchedule {
-  return {
-    monday: { day: "monday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes: "Regular Shift" },
-    tuesday: { day: "tuesday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes: "Regular Shift" },
-    wednesday: { day: "wednesday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes: "Regular Shift" },
-    thursday: { day: "thursday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes: "Regular Shift" },
-    friday: { day: "friday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes: "Regular Shift" },
-    saturday: { day: "saturday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: false, notes: "Regular Shift" },
-    sunday: { day: "sunday", workHourStart: baseStart, workHourEnd: baseEnd, requiredHours: baseRequired, breakDurationMinutes: breakDuration, isRestDay: true, notes: "Rest Day" },
-  };
+  if (isMorningShift(baseStart, baseEnd)) {
+    return createMorningWeeklySchedule(baseStart, baseEnd, "Morning Shift (Mon–Fri)", baseRequired, breakDuration);
+  }
+  return createEveningWeeklySchedule(baseStart, baseEnd, "Regular Shift", baseRequired, breakDuration);
 }
 
 export function getEmployeeSchedule(
@@ -1280,11 +1536,33 @@ export function getEmployeeSchedule(
   // Determine target date string (YYYY-MM-DD)
   let dateStr: string;
   if (!targetDate) {
-    dateStr = getBusinessDate(new Date());
+    // Avoid infinite recursion: resolve raw Manila date/time for shift check if needed
+    const m = getManilaDate(new Date());
+    const fmt = (dt: Date) =>
+      [dt.getFullYear(), String(dt.getMonth() + 1).padStart(2, "0"), String(dt.getDate()).padStart(2, "0")].join("-");
+    const todayCal = fmt(m);
+    if (emp && m.getHours() < 12) {
+      const shiftGrp = emp.shiftGroup;
+      if (shiftGrp === "morning") {
+        dateStr = todayCal;
+      } else {
+        // Check employee's own configured start/end without calling getEmployeeSchedule recursively
+        const rawStart = emp.workHourStart || emp.weeklySchedule?.[getDayOfWeekKey(todayCal)]?.workHourStart || settings?.workHourStart || "22:00";
+        const rawEnd = emp.workHourEnd || emp.weeklySchedule?.[getDayOfWeekKey(todayCal)]?.workHourEnd || settings?.workHourEnd || "07:00";
+        if (isMorningShift(rawStart, rawEnd)) {
+          dateStr = todayCal;
+        } else {
+          m.setDate(m.getDate() - 1);
+          dateStr = fmt(m);
+        }
+      }
+    } else {
+      dateStr = getBusinessDate(new Date(), undefined, settings);
+    }
   } else if (typeof targetDate === "string") {
     dateStr = targetDate.includes("T") ? targetDate.split("T")[0] : targetDate;
   } else {
-    dateStr = getBusinessDate(targetDate);
+    dateStr = getManilaDateString(targetDate);
   }
 
   const dayOfWeek = getDayOfWeekKey(dateStr);
@@ -1329,22 +1607,41 @@ export function getEmployeeSchedule(
   // PRIORITY 2: Weekly Work Schedule for that day
   if (emp?.weeklySchedule && emp.weeklySchedule[dayOfWeek]) {
     const daySched = emp.weeklySchedule[dayOfWeek]!;
-    let workHourStart = daySched.workHourStart || companyStart;
-    let workHourEnd = daySched.workHourEnd || companyEnd;
+    const safeMorning = getSafeMorningShiftDefaults(settings);
+    const empMorningStart = emp.workHourStart && emp.workHourEnd && isMorningShift(emp.workHourStart, emp.workHourEnd)
+      ? emp.workHourStart
+      : safeMorning.start;
+    const empMorningEnd = emp.workHourStart && emp.workHourEnd && isMorningShift(emp.workHourStart, emp.workHourEnd)
+      ? emp.workHourEnd
+      : safeMorning.end;
 
-    // Automatic daylight saving shift transition for regular night-shift employees:
-    // If weekly schedule was configured as 21:00-06:00, but target date is Nov 1 onwards, use 22:00-07:00
-    if (isWinterDST && workHourStart === "21:00" && workHourEnd === "06:00") {
-      workHourStart = "22:00";
-      workHourEnd = "07:00";
-    } else if (!isWinterDST && workHourStart === "22:00" && workHourEnd === "07:00") {
-      workHourStart = "21:00";
-      workHourEnd = "06:00";
+    let workHourStart = daySched.workHourStart || (emp.shiftGroup === "morning" ? empMorningStart : companyStart);
+    let workHourEnd = daySched.workHourEnd || (emp.shiftGroup === "morning" ? empMorningEnd : companyEnd);
+    let isRestDay = !!daySched.isRestDay;
+
+    // Morning Shift protection: strip leftover night shift from weekly schedule unless active override applies (Priority 1)
+    if (emp.shiftGroup === "morning" && isOvernightShift(workHourStart, workHourEnd)) {
+      workHourStart = empMorningStart;
+      workHourEnd = empMorningEnd;
+      if (dayOfWeek === "saturday" || dayOfWeek === "sunday") {
+        isRestDay = true;
+      }
+    }
+
+    // Only auto-apply legacy DST rewrite when employee did NOT opt into explicit/locked shift hours
+    const allowAutoDstRewrite = !emp.respectExplicitHours && emp.shiftGroup !== "morning";
+    if (allowAutoDstRewrite) {
+      if (isWinterDST && workHourStart === "21:00" && workHourEnd === "06:00") {
+        workHourStart = "22:00";
+        workHourEnd = "07:00";
+      } else if (!isWinterDST && workHourStart === "22:00" && workHourEnd === "07:00") {
+        workHourStart = "21:00";
+        workHourEnd = "06:00";
+      }
     }
 
     const requiredHours = daySched.requiredHours !== undefined ? daySched.requiredHours : 8;
     const breakDurationMinutes = daySched.breakDurationMinutes !== undefined ? daySched.breakDurationMinutes : 60;
-    const isRestDay = !!daySched.isRestDay;
     const dayNameCapitalized = dayOfWeek ? dayOfWeek.charAt(0).toUpperCase() + dayOfWeek.slice(1) : "";
     const label = isRestDay
       ? `${dayNameCapitalized}: Rest Day`
@@ -1359,7 +1656,7 @@ export function getEmployeeSchedule(
       isOverride: false,
       source: "weekly",
       label,
-      notes: daySched.notes || `${dayNameCapitalized} Schedule`,
+      notes: isRestDay ? "Rest Day" : (daySched.notes || `${dayNameCapitalized} Schedule`),
       date: dateStr,
       dayOfWeek,
     };
@@ -1376,42 +1673,86 @@ export function getEmployeeSchedule(
     let workHourStart = emp.workHourStart;
     let workHourEnd = emp.workHourEnd;
 
-    if (isWinterDST && workHourStart === "21:00" && workHourEnd === "06:00") {
-      workHourStart = "22:00";
-      workHourEnd = "07:00";
-    } else if (!isWinterDST && workHourStart === "22:00" && workHourEnd === "07:00") {
-      workHourStart = "21:00";
-      workHourEnd = "06:00";
+    // Morning Shift protection: never fall back to overnight/night hours in regular profile
+    if (emp.shiftGroup === "morning" && isOvernightShift(workHourStart, workHourEnd)) {
+      const safeMorning = getSafeMorningShiftDefaults(settings);
+      workHourStart = safeMorning.start;
+      workHourEnd = safeMorning.end;
+    }
+
+    const allowAutoDstRewrite = !emp.respectExplicitHours && emp.shiftGroup !== "morning";
+    if (allowAutoDstRewrite) {
+      if (isWinterDST && workHourStart === "21:00" && workHourEnd === "06:00") {
+        workHourStart = "22:00";
+        workHourEnd = "07:00";
+      } else if (!isWinterDST && workHourStart === "22:00" && workHourEnd === "07:00") {
+        workHourStart = "21:00";
+        workHourEnd = "06:00";
+      }
     }
 
     const requiredHours = emp.requiredHours !== undefined ? emp.requiredHours : 8;
-    const label = `${formatTo12Hour(workHourStart)} – ${formatTo12Hour(workHourEnd)}`;
+    const isMorning = emp.shiftGroup === "morning" || isMorningShift(workHourStart, workHourEnd);
+    const isRestDay = isMorning
+      ? (dayOfWeek === "saturday" || dayOfWeek === "sunday")
+      : dayOfWeek === "sunday";
+    const label = isRestDay
+      ? `${dayOfWeek.charAt(0).toUpperCase() + dayOfWeek.slice(1)}: Rest Day`
+      : `${formatTo12Hour(workHourStart)} – ${formatTo12Hour(workHourEnd)}`;
     return {
       workHourStart,
       workHourEnd,
       requiredHours,
       breakDurationMinutes: 60,
-      isRestDay: false,
+      isRestDay,
       isCustom: true,
       isOverride: false,
       source: "custom",
       label,
-      notes: emp.scheduleNotes || "Custom Shift",
+      notes: emp.scheduleNotes || (isMorning ? "Morning Shift (Mon–Fri)" : "Evening Shift (Mon–Sat)"),
       date: dateStr,
       dayOfWeek,
     };
   }
 
-  // PRIORITY 4: Company Default Schedule
+  // PRIORITY 4: Company / Shift Group Default Schedule
+  if (emp?.shiftGroup === "morning") {
+    const safeMorning = getSafeMorningShiftDefaults(settings);
+    const isRest = dayOfWeek === "saturday" || dayOfWeek === "sunday";
+    const label = isRest
+      ? `${dayOfWeek.charAt(0).toUpperCase() + dayOfWeek.slice(1)}: Rest Day`
+      : `${formatTo12Hour(safeMorning.start)} – ${formatTo12Hour(safeMorning.end)}`;
+    return {
+      workHourStart: safeMorning.start,
+      workHourEnd: safeMorning.end,
+      requiredHours: 8,
+      breakDurationMinutes: 60,
+      isRestDay: isRest,
+      isCustom: false,
+      isOverride: false,
+      source: "default",
+      label,
+      notes: "Morning Shift (Mon–Fri)",
+      date: dateStr,
+      dayOfWeek,
+    };
+  }
+
   const effectiveCompanyStart = isWinterDST && companyStart === "21:00" ? "22:00" : (!isWinterDST && companyStart === "22:00" ? "21:00" : companyStart);
   const effectiveCompanyEnd = isWinterDST && companyEnd === "06:00" ? "07:00" : (!isWinterDST && companyEnd === "07:00" ? "06:00" : companyEnd);
-  const label = `${formatTo12Hour(effectiveCompanyStart)} – ${formatTo12Hour(effectiveCompanyEnd)}`;
+  const isDefaultMorning = isMorningShift(effectiveCompanyStart, effectiveCompanyEnd);
+  const isDefaultRest = isDefaultMorning
+    ? (dayOfWeek === "saturday" || dayOfWeek === "sunday")
+    : dayOfWeek === "sunday";
+  const label = isDefaultRest
+    ? `${dayOfWeek.charAt(0).toUpperCase() + dayOfWeek.slice(1)}: Rest Day`
+    : `${formatTo12Hour(effectiveCompanyStart)} – ${formatTo12Hour(effectiveCompanyEnd)}`;
   return {
     workHourStart: effectiveCompanyStart,
     workHourEnd: effectiveCompanyEnd,
     requiredHours: 8,
     breakDurationMinutes: 60,
-    isRestDay: false,
+    isRestDay: isDefaultRest,
     isCustom: false,
     isOverride: false,
     source: "default",
@@ -1422,20 +1763,121 @@ export function getEmployeeSchedule(
   };
 }
 
+export function isEmployeeScheduledWorkingDay(
+  emp: Employee | null | undefined,
+  dateStr: string,
+  settings?: any | null
+): boolean {
+  const sched = getEmployeeSchedule(emp, settings, dateStr);
+  return !sched.isRestDay;
+}
+
+export function getEmployeeExpectedWorkingDates(
+  emp: Employee | null | undefined,
+  startDateStr: string,
+  endDateStr: string,
+  noWorkDateSet: Set<string> = new Set(),
+  settings?: any | null
+): string[] {
+  if (!startDateStr || !endDateStr) return [];
+  const start = new Date(startDateStr + "T12:00:00");
+  const end = new Date(endDateStr + "T12:00:00");
+  if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) return [];
+
+  const dates: string[] = [];
+  const cur = new Date(start);
+  let safety = 0;
+  while (cur <= end && safety < 400) {
+    safety++;
+    const y = cur.getFullYear();
+    const m = String(cur.getMonth() + 1).padStart(2, "0");
+    const d = String(cur.getDate()).padStart(2, "0");
+    const dStr = `${y}-${m}-${d}`;
+    if (!noWorkDateSet.has(dStr) && isEmployeeScheduledWorkingDay(emp, dStr, settings)) {
+      dates.push(dStr);
+    }
+    cur.setDate(cur.getDate() + 1);
+  }
+  return dates;
+}
+
+export function getEmployeeShiftSummaryLabel(
+  emp?: Employee | null,
+  settings?: any | null,
+  referenceDate?: string
+): {
+  group: ShiftGroup;
+  title: string;
+  daysPattern: string;
+  timeRange: string;
+  defaultDivisor: number;
+} {
+  const group = getEmployeeShiftGroup(emp, settings);
+  const sampleDate = referenceDate || getBusinessDateForEmployee(emp || undefined, settings);
+  // Find a working day sample from weeklySchedule if sampleDate is rest day
+  let workStart = emp?.workHourStart || settings?.workHourStart || "22:00";
+  let workEnd = emp?.workHourEnd || settings?.workHourEnd || "07:00";
+  const sched = getEmployeeSchedule(emp, settings, sampleDate);
+  if (!sched.isRestDay) {
+    workStart = sched.workHourStart;
+    workEnd = sched.workHourEnd;
+  } else if (emp?.weeklySchedule) {
+    const firstActive = DAYS_OF_WEEK.map(d => emp.weeklySchedule?.[d.key]).find(d => d && !d.isRestDay);
+    if (firstActive) {
+      workStart = firstActive.workHourStart;
+      workEnd = firstActive.workHourEnd;
+    }
+  }
+  const timeRange = `${formatTo12Hour(workStart)} – ${formatTo12Hour(workEnd)}`;
+  const daysPattern = group === "morning" ? "Mon–Fri" : "Mon–Sat";
+  const defaultDivisor = emp?.workingDaysPerMonth && emp.workingDaysPerMonth > 0
+    ? emp.workingDaysPerMonth
+    : group === "morning"
+    ? (settings?.morningDefaultDivisor || 20)
+    : (settings?.eveningDefaultDivisor || 22);
+
+  return {
+    group,
+    title: group === "morning" ? `Morning Shift (${daysPattern})` : `Evening Shift (${daysPattern})`,
+    daysPattern,
+    timeRange,
+    defaultDivisor
+  };
+}
+
 export function getScheduleTimesForLog(
-  log: { date?: string; shiftStart?: string | null; shiftEnd?: string | null; breakStart?: string | null; breakEnd?: string | null },
+  log: {
+    date?: string;
+    timeIn?: string | null;
+    timeOut?: string | null;
+    shiftStart?: string | null;
+    shiftEnd?: string | null;
+    breakStart?: string | null;
+    breakEnd?: string | null;
+    isNightShiftAssignment?: boolean;
+  },
   emp?: Employee | null,
   settings?: any
 ): { shiftStart: string; shiftEnd: string; breakStart: string; breakEnd: string } {
   const dateStr = log?.date || "";
   const isWinter = dateStr >= "2026-11-01";
-  const defaultSeasonalStart = isWinter ? "22:00" : "21:00";
-  const defaultSeasonalEnd = isWinter ? "07:00" : "06:00";
-  const defaultBreakStart = isWinter ? "03:00" : "02:00";
-  const defaultBreakEnd = isWinter ? "04:00" : "03:00";
+  const isMorningEmp = emp ? getEmployeeShiftGroup(emp, settings) === "morning" : false;
+  const safeMorning = getSafeMorningShiftDefaults(settings);
+  const defaultSeasonalStart = isMorningEmp ? safeMorning.start : (isWinter ? "22:00" : "21:00");
+  const defaultSeasonalEnd = isMorningEmp ? safeMorning.end : (isWinter ? "07:00" : "06:00");
 
   let shiftStart = log?.shiftStart;
   let shiftEnd = log?.shiftEnd;
+
+  // If employee is a Morning Shift staff, ignore stale night-shift tags on normal morning punches
+  // UNLESS there is an active night override on this date, explicit isNightShiftAssignment flag, or evening/night punches.
+  if (isMorningEmp && shiftStart && isOvernightShift(shiftStart, shiftEnd)) {
+    const sentToNight = isLogSentToNightShift(log as Partial<Attendance>, emp, settings);
+    if (!sentToNight) {
+      shiftStart = undefined;
+      shiftEnd = undefined;
+    }
+  }
 
   if (!shiftStart || !shiftEnd) {
     if (emp) {
@@ -1445,11 +1887,15 @@ export function getScheduleTimesForLog(
     }
   }
 
+  const resolvedStart = shiftStart || defaultSeasonalStart;
+  const resolvedEnd = shiftEnd || defaultSeasonalEnd;
+  const dynamicBreak = getDefaultBreakWindow(resolvedStart, resolvedEnd);
+
   return {
-    shiftStart: shiftStart || defaultSeasonalStart,
-    shiftEnd: shiftEnd || defaultSeasonalEnd,
-    breakStart: log?.breakStart || defaultBreakStart,
-    breakEnd: log?.breakEnd || defaultBreakEnd
+    shiftStart: resolvedStart,
+    shiftEnd: resolvedEnd,
+    breakStart: log?.breakStart || dynamicBreak.breakStart,
+    breakEnd: log?.breakEnd || dynamicBreak.breakEnd
   };
 }
 
@@ -1487,17 +1933,42 @@ export function isEmployeeInTraining(emp?: Partial<Employee> | null): boolean {
 }
 
 /**
- * Computes inclusive Training End Date from start date and months (1 month = 4 weeks = 28 days).
+ * Computes inclusive Training End Date from start date and months.
+ * - "workdays" (default): 1 month = 4 Mon–Fri work weeks (20 working days, e.g. Oct 26 -> Nov 20),
+ *   2 months = 8 Mon–Fri work weeks (40 working days).
+ * - "calendar": 1 month = 28 calendar days, 2 months = 56 calendar days.
  */
-export function computeTrainingEndDate(startDateStr: string, months: 1 | 2 = 1): string {
+export function computeTrainingEndDate(
+  startDateStr: string,
+  months: 1 | 2 = 1,
+  mode: "workdays" | "calendar" = "workdays"
+): string {
   const safeStart = /^\d{4}-\d{2}-\d{2}$/.test(startDateStr || "")
     ? startDateStr
     : new Date().toISOString().split("T")[0];
   const [y, m, d] = safeStart.split("-").map(Number);
   const dt = new Date(y, (m || 1) - 1, d || 1);
-  const totalDays = (months === 2 ? 2 : 1) * 28; // 1 month = 4 weeks (28 days), 2 months = 8 weeks (56 days)
-  dt.setDate(dt.getDate() + (totalDays - 1));
   const pad2 = (n: number) => String(n).padStart(2, "0");
+
+  if (mode === "calendar") {
+    const totalDays = (months === 2 ? 2 : 1) * 28;
+    dt.setDate(dt.getDate() + (totalDays - 1));
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+
+  // Workdays mode: 20 working days (4 Mon-Fri weeks) per 1 month, 40 working days per 2 months
+  const targetWorkdays = (months === 2 ? 2 : 1) * 20;
+  let counted = 0;
+  let safety = 0;
+  while (counted < targetWorkdays && safety < 120) {
+    const dayOfWeek = dt.getDay();
+    if (dayOfWeek !== 0 && dayOfWeek !== 6) {
+      counted++;
+      if (counted >= targetWorkdays) break;
+    }
+    dt.setDate(dt.getDate() + 1);
+    safety++;
+  }
   return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
 }
 
@@ -1505,7 +1976,7 @@ export interface TrainingProgressInfo {
   isTraining: boolean;
   months: 1 | 2;
   totalWeeks: 4 | 8;
-  totalDays: 28 | 56;
+  totalDays: number;
   currentWeek: number;
   currentDay: number;
   daysElapsed: number;
@@ -1514,11 +1985,15 @@ export interface TrainingProgressInfo {
   endDate: string;
   progressPct: number;
   isCompleted: boolean;
+  isFinishingThisWeek: boolean;
+  weekStartDate: string;
+  weekEndDate: string;
   isExtended: boolean;
 }
 
 /**
- * Returns live 4-week / 8-week training progress details (1 month = 4 weeks in total).
+ * Returns live 4-week / 8-week training progress details (1 month = 4 weeks in total),
+ * honoring custom start & end dates (e.g., Oct 26 -> Nov 20) and detecting trainees finishing this week.
  */
 export function getTrainingProgress(
   emp?: Partial<Employee> | null,
@@ -1527,7 +2002,6 @@ export function getTrainingProgress(
   const inTraining = isEmployeeInTraining(emp);
   const months: 1 | 2 = emp?.trainingMonths === 2 || emp?.trainingExtended ? 2 : 1;
   const totalWeeks: 4 | 8 = months === 2 ? 8 : 4;
-  const totalDays: 28 | 56 = months === 2 ? 56 : 28;
   const startDate =
     (emp?.trainingStartDate && /^\d{4}-\d{2}-\d{2}$/.test(emp.trainingStartDate)
       ? emp.trainingStartDate
@@ -1537,7 +2011,7 @@ export function getTrainingProgress(
   const endDate =
     emp?.trainingEndDate && /^\d{4}-\d{2}-\d{2}$/.test(emp.trainingEndDate)
       ? emp.trainingEndDate
-      : computeTrainingEndDate(startDate, months);
+      : computeTrainingEndDate(startDate, months, "workdays");
 
   const todayRef =
     referenceDateStr && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateStr)
@@ -1548,20 +2022,38 @@ export function getTrainingProgress(
     const [yy, mm, dd] = s.split("-").map(Number);
     return new Date(yy, (mm || 1) - 1, dd || 1).getTime();
   };
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const fmtDate = (dObj: Date) =>
+    `${dObj.getFullYear()}-${pad2(dObj.getMonth() + 1)}-${pad2(dObj.getDate())}`;
 
+  const spanDays = Math.max(1, Math.floor((toMidnight(endDate) - toMidnight(startDate)) / 86400000) + 1);
   const diffDays = Math.floor((toMidnight(todayRef) - toMidnight(startDate)) / 86400000);
-  const daysElapsed = Math.max(0, Math.min(totalDays, diffDays + 1));
-  const currentDay = Math.max(1, Math.min(totalDays, diffDays + 1));
-  const currentWeek = Math.max(1, Math.min(totalWeeks, Math.ceil(currentDay / 7)));
-  const daysRemaining = Math.max(0, Math.floor((toMidnight(endDate) - toMidnight(todayRef)) / 86400000) + 1);
-  const progressPct = Math.max(0, Math.min(100, Math.round((daysElapsed / totalDays) * 100)));
+  const daysElapsed = Math.max(0, Math.min(spanDays, diffDays + 1));
+  const currentDay = Math.max(1, Math.min(spanDays, diffDays + 1));
+  const computedWeek = diffDays < 0 ? 1 : Math.ceil((daysElapsed / spanDays) * totalWeeks);
+  const currentWeek = Math.max(1, Math.min(totalWeeks, computedWeek));
+  const daysRemaining = todayRef > endDate ? 0 : Math.max(0, Math.floor((toMidnight(endDate) - toMidnight(todayRef)) / 86400000) + 1);
+  const progressPct = todayRef > endDate ? 100 : Math.max(0, Math.min(100, Math.round((daysElapsed / spanDays) * 100)));
   const isCompleted = todayRef > endDate;
+
+  // Compute Mon–Sun window for referenceDateStr to detect "Finishing Training This Week"
+  const [ry, rm, rd] = todayRef.split("-").map(Number);
+  const refObj = new Date(ry, (rm || 1) - 1, rd || 1);
+  const dow = refObj.getDay(); // 0=Sun..6=Sat
+  const offsetToMon = dow === 0 ? -6 : 1 - dow;
+  const monObj = new Date(refObj);
+  monObj.setDate(refObj.getDate() + offsetToMon);
+  const sunObj = new Date(monObj);
+  sunObj.setDate(monObj.getDate() + 6);
+  const weekStartDate = fmtDate(monObj);
+  const weekEndDate = fmtDate(sunObj);
+  const isFinishingThisWeek = endDate >= weekStartDate && endDate <= weekEndDate;
 
   return {
     isTraining: inTraining,
     months,
     totalWeeks,
-    totalDays,
+    totalDays: spanDays,
     currentWeek,
     currentDay,
     daysElapsed,
@@ -1570,6 +2062,9 @@ export function getTrainingProgress(
     endDate,
     progressPct,
     isCompleted,
+    isFinishingThisWeek,
+    weekStartDate,
+    weekEndDate,
     isExtended: months === 2 || Boolean(emp?.trainingExtended)
   };
 }
@@ -1585,8 +2080,16 @@ export function getEmployeeRateForDate(
 ): EffectiveEmployeeRate {
   const inTraining = isEmployeeInTraining(emp);
   const fixedTraineeAllowance = emp.allowance && emp.allowance > 0 ? emp.allowance : 5000;
+  const shiftGroup = getEmployeeShiftGroup(emp);
+  const divisor = emp.workingDaysPerMonth && emp.workingDaysPerMonth > 0
+    ? emp.workingDaysPerMonth
+    : shiftGroup === "morning"
+    ? 20
+    : 22;
   const currentSalary = inTraining ? 0 : (emp.salary || 0);
-  const currentDailyRate = inTraining ? 0 : (emp.dailyRate || (currentSalary > 0 ? parseFloat((currentSalary / 22).toFixed(2)) : 0));
+  const currentDailyRate = inTraining
+    ? 0
+    : (emp.dailyRate || (currentSalary > 0 ? parseFloat((currentSalary / divisor).toFixed(2)) : 0));
   const currentAllowance = inTraining ? fixedTraineeAllowance : (emp.allowance || 0);
   const currentOtRate = inTraining ? 0 : (emp.otRate || (currentDailyRate > 0 ? parseFloat((currentDailyRate / 8).toFixed(2)) : 0));
 
@@ -1773,6 +2276,69 @@ export function calculateCompanyNightShiftHours(
  * Computes hours worked strictly between 10:00 PM (22:00) and 6:00 AM (06:00)
  * pursuant to Article 86 of the Labor Code of the Philippines (Statutory Night Shift Differential).
  */
+/**
+ * Determines whether a specific attendance log represents a genuine Night Shift work assignment
+ * (used both to protect Morning-shift staff from leftover night-shift labels on daytime punches,
+ * and to ensure Morning-shift staff who ARE sent to Night Shift receive Night Shift Differential pay).
+ */
+export function isLogSentToNightShift(
+  log: Partial<Attendance> | null | undefined,
+  emp?: Partial<Employee> | null,
+  settings?: any | null
+): boolean {
+  if (!log) return false;
+  if (log.status === "Absent" || log.status === "Paid Leave" || log.status === "Birthday Leave" || log.status === "Absent Notice") {
+    return false;
+  }
+
+  const parseMin = parseScheduleTimeToMinutes;
+  const inMins = parseMin(log.timeIn);
+  const outMins = parseMin(log.timeOut);
+
+  // 1. Explicit assignment flag on the attendance record
+  if (log.isNightShiftAssignment === true) {
+    return true;
+  }
+
+  // 2. Active date-specific scheduleOverride on employee sending them to night shift
+  if (emp?.scheduleOverride && log.date && emp.scheduleOverride.date === log.date && !emp.scheduleOverride.isRestDay) {
+    if (isQualifyingNightShift(emp.scheduleOverride.workHourStart, emp.scheduleOverride.workHourEnd)) {
+      return true;
+    }
+  }
+
+  // 3. Actual punch-in / punch-out occurred in evening/night or crossed midnight
+  if (inMins !== null) {
+    // Clocked in from 6:00 PM (18:00) through 3:00 AM (03:00)
+    if (inMins >= 18 * 60 || inMins <= 3 * 60) {
+      return true;
+    }
+    // Clocked in during afternoon (e.g. 16:00–17:59) and worked overnight / past 10:00 PM
+    if (inMins >= 16 * 60 && outMins !== null && (outMins <= inMins || outMins >= 22 * 60)) {
+      return true;
+    }
+    // Clocked in during daytime morning (04:00–15:59) and timed out before 10:00 PM same day -> definitely daytime shift
+    if (inMins >= 4 * 60 && inMins < 16 * 60 && (outMins === null || (outMins >= inMins && outMins < 22 * 60))) {
+      return false;
+    }
+  }
+
+  // 4. Explicit night shift window recorded directly on the attendance log
+  if (log.shiftStart && log.shiftEnd && isQualifyingNightShift(log.shiftStart, log.shiftEnd, log.timeIn)) {
+    return true;
+  }
+
+  // 5. Fallback for non-morning employees
+  if (emp && getEmployeeShiftGroup(emp, settings) !== "morning") {
+    const sched = log.date ? getEmployeeSchedule(emp as Employee, settings, log.date) : null;
+    if (sched && !sched.isRestDay && isQualifyingNightShift(sched.workHourStart, sched.workHourEnd, log.timeIn)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function calculateNightDifferentialHours(
   log: Partial<Attendance>,
   defaultShiftStart: string = "21:00",
@@ -1800,9 +2366,20 @@ export function calculateNightDifferentialHours(
     return h * 60 + m;
   };
 
+  const schedShiftStart = log.shiftStart || defaultShiftStart;
+  const schedShiftEnd = log.shiftEnd || defaultShiftEnd;
+  const schedInMins = parseMinutes(schedShiftStart);
+  const isNightSched = isQualifyingNightShift(schedShiftStart, schedShiftEnd, log.timeIn);
+
   // Resolve start and end times, falling back to schedule or defaults
-  let inMins = parseMinutes(log.timeIn) ?? parseMinutes(log.shiftStart || defaultShiftStart) ?? 1260;
-  let outMins = parseMinutes(log.timeOut) ?? parseMinutes(log.shiftEnd || defaultShiftEnd) ?? 360;
+  let inMins = parseMinutes(log.timeIn) ?? schedInMins ?? 1260;
+  let outMins = parseMinutes(log.timeOut) ?? parseMinutes(schedShiftEnd) ?? 360;
+
+  // On regular daytime/morning shifts (e.g. 6:00 AM - 3:00 PM), unapproved early arrival
+  // before 6:00 AM (e.g. 5:45 AM) must NOT trigger phantom night shift differential.
+  if (!isNightSched && schedInMins !== null && schedInMins >= 360 && inMins < schedInMins && !log.earlyInApproved) {
+    inMins = schedInMins;
+  }
 
   // Handle shift timeline crossing midnight (e.g. 21:00 to 06:00, 22:00 to 07:00, 23:00 to 08:00)
   if (outMins <= inMins) {
@@ -1854,6 +2431,69 @@ export function calculateNightDifferentialHours(
   const rawNightHours = Math.round((nightMinutes / 60) * 100) / 100;
   // Statutory rule: Night differential cannot exceed actual hours worked for the shift
   return Math.min(rawNightHours, hoursWorked);
+}
+
+/**
+ * Calculates payable Night Shift Differential hours for a single attendance log across both shifts:
+ * - Regular Morning Shift days -> strictly 0h (no phantom night diff).
+ * - Morning Shift employees temporarily sent to Night Shift -> ALWAYS pays Art. 86 Night Diff (10%),
+ *   even if the cutoff's general enableNightDiff flag is false.
+ * - Evening/Night Shift employees -> pays when cutoffEnableNightDiff is active.
+ */
+export function calculatePayableNightDiffHoursForLog(
+  log: Partial<Attendance>,
+  emp?: Employee | null,
+  settings?: any | null,
+  cutoffEnableNightDiff: boolean = true
+): number {
+  if (!log || log.status === "Absent" || (log.hoursWorked || 0) <= 0) return 0;
+  const isLeave =
+    log.status === "Paid Leave" ||
+    log.status === "Birthday Leave" ||
+    log.status === "Absent Notice" ||
+    (typeof log.status === "string" && log.status.toLowerCase().includes("leave"));
+  if (isLeave) return 0;
+
+  const isMorningEmp = emp
+    ? getEmployeeShiftGroup(emp, settings) === "morning"
+    : isMorningShift(log.shiftStart, log.shiftEnd);
+  const sentToNight = isLogSentToNightShift(log, emp, settings);
+
+  if (isMorningEmp) {
+    if (!sentToNight) return 0;
+    // Resolve the night shift schedule applied to this log
+    const ov = emp?.scheduleOverride && log.date && emp.scheduleOverride.date === log.date && !emp.scheduleOverride.isRestDay
+      ? emp.scheduleOverride
+      : null;
+    const nightStart =
+      (log.shiftStart && isQualifyingNightShift(log.shiftStart, log.shiftEnd, log.timeIn) ? log.shiftStart : null) ||
+      (ov && isQualifyingNightShift(ov.workHourStart, ov.workHourEnd) ? ov.workHourStart : null) ||
+      (log.timeIn && isQualifyingNightShift(null, null, log.timeIn) ? log.timeIn.slice(0, 5) : null) ||
+      "22:00";
+    const nightEnd =
+      (log.shiftEnd && isQualifyingNightShift(log.shiftStart, log.shiftEnd, log.timeIn) ? log.shiftEnd : null) ||
+      (ov && isQualifyingNightShift(ov.workHourStart, ov.workHourEnd) ? ov.workHourEnd : null) ||
+      "07:00";
+    const dynBreak = getDefaultBreakWindow(nightStart, nightEnd);
+    return calculateNightDifferentialHours(
+      { ...log, shiftStart: nightStart, shiftEnd: nightEnd },
+      nightStart,
+      nightEnd,
+      log.breakStart || dynBreak.breakStart,
+      log.breakEnd || dynBreak.breakEnd
+    );
+  }
+
+  if (!cutoffEnableNightDiff) return 0;
+
+  const schedTimes = getScheduleTimesForLog(log, emp, settings);
+  return calculateNightDifferentialHours(
+    log,
+    schedTimes.shiftStart,
+    schedTimes.shiftEnd,
+    schedTimes.breakStart,
+    schedTimes.breakEnd
+  );
 }
 
 /**

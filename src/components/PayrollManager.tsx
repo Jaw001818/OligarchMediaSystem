@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { db, handleFirestoreError, OperationType, collection, addDoc, doc, updateDoc, setDoc, deleteDoc, getDocs, query, where } from "../firebase";
-import { Employee, Attendance, Payroll, PayrollPeriod, LeaveRequest, CashAdvance, BossDebt, AppSettings, NoWorkDay } from "../types";
-import { sendNotificationEmail, sendBulkPayrollEmails, calculateLateMinutes, getBirthdayWeekInfo, getEmployeeRateForDate, calculateSalaryIncrease, getBusinessDate, calculateNightDifferentialHours, getScheduleTimesForLog, getEmployeeSchedule, isEmployeeInTraining, getTrainingProgress } from "../utils";
+import { Employee, Attendance, Payroll, PayrollPeriod, LeaveRequest, CashAdvance, BossDebt, AppSettings, NoWorkDay, TraineePayoutOption, ShiftGroup, PaymentBasis } from "../types";
+import { sendNotificationEmail, sendBulkPayrollEmails, calculateLateMinutes, getBirthdayWeekInfo, getEmployeeRateForDate, calculateSalaryIncrease, getBusinessDate, calculateNightDifferentialHours, calculatePayableNightDiffHoursForLog, isLogSentToNightShift, getScheduleTimesForLog, getEmployeeSchedule, isEmployeeInTraining, getTrainingProgress, getEmployeeExpectedWorkingDates, getEmployeeShiftGroup, getEmployeeShiftSummaryLabel, isEmployeeScheduledWorkingDay } from "../utils";
 import BossCutoffAttendanceSummary from "./BossCutoffAttendanceSummary";
 import { subscribeToGoogleAuth, getAccessToken } from "../services/googleAuth";
 import { jsPDF } from "jspdf";
@@ -54,7 +54,10 @@ import {
   CheckSquare,
   Square,
   MailWarning,
-  Banknote
+  Banknote,
+  FileSpreadsheet,
+  Copy,
+  GraduationCap
 } from "lucide-react";
 
 interface PayrollManagerProps {
@@ -112,6 +115,36 @@ export default function PayrollManager({
   const [periodRelease, setPeriodRelease] = useState("");
   const [newPeriodEnableNightDiff, setNewPeriodEnableNightDiff] = useState(true);
   const [newPeriodEnableOT125, setNewPeriodEnableOT125] = useState(true);
+  const [periodCutoffScope, setPeriodCutoffScope] = useState<"all" | "trainees_only" | "custom">("all");
+  const [periodShiftFilter, setPeriodShiftFilter] = useState<"all" | "morning" | "evening">("all");
+  const [periodPaymentBasis, setPeriodPaymentBasis] = useState<PaymentBasis>(settings?.defaultPaymentBasis || "prorated_hours");
+  const [periodIsAdvance, setPeriodIsAdvance] = useState(false);
+  const [periodTraineeAllowanceMode, setPeriodTraineeAllowanceMode] = useState<"cutoff_half" | "full_monthly" | "advanced">("cutoff_half");
+  const [periodTraineeDefaultAdvanceAmt, setPeriodTraineeDefaultAdvanceAmt] = useState<number>(0);
+  const [periodTraineeCustomPayouts, setPeriodTraineeCustomPayouts] = useState<
+    Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }>
+  >({});
+  const [periodSelectedEmpIds, setPeriodSelectedEmpIds] = useState<string[]>([]);
+  const [periodNotes, setPeriodNotes] = useState("");
+
+  // Table filter & Boss Trainee Advance Sheet Modal states
+  const [payrollTableFilter, setPayrollTableFilter] = useState<"all" | "morning" | "evening" | "trainees" | "finishing_this_week">("all");
+  const [isTraineeAdvanceSheetOpen, setIsTraineeAdvanceSheetOpen] = useState(false);
+  const [advanceSheetScope, setAdvanceSheetScope] = useState<"finishing_this_week" | "all_trainees" | "custom">("finishing_this_week");
+  const [advanceSheetRefDate, setAdvanceSheetRefDate] = useState(() => getBusinessDate());
+  const [advanceSheetPayoutMode, setAdvanceSheetPayoutMode] = useState<"full_5000" | "cutoff_2500" | "he_advanced" | "cutoff_net">("full_5000");
+  const [advanceSheetSelectedIds, setAdvanceSheetSelectedIds] = useState<Record<string, boolean>>({});
+  const [advanceSheetRowOptions, setAdvanceSheetRowOptions] = useState<Record<string, TraineePayoutOption>>({});
+  const [advanceSheetAlreadyAdvanced, setAdvanceSheetAlreadyAdvanced] = useState<Record<string, number>>({});
+  const [advanceSheetCustomAmounts, setAdvanceSheetCustomAmounts] = useState<Record<string, number>>({});
+  const [advanceSheetCustomNotes, setAdvanceSheetCustomNotes] = useState<Record<string, string>>({});
+
+  // Inline Payroll Table Trainee Payout ("Full" / "Half" / "He Advanced") editor state
+  const [editingTraineeAdvEmpKey, setEditingTraineeAdvEmpKey] = useState<string | null>(null);
+  const [editingTraineeAdvTaken, setEditingTraineeAdvTaken] = useState<number>(5000);
+  const [editingTraineeAdvPay, setEditingTraineeAdvPay] = useState<number>(0);
+  const [editingTraineeAdvNote, setEditingTraineeAdvNote] = useState<string>("");
+  const [savingTraineePayoutKey, setSavingTraineePayoutKey] = useState<string | null>(null);
 
   // Viewing Payslip modal states
   const [selectedPayslip, setSelectedPayslip] = useState<Payroll | null>(null);
@@ -597,14 +630,362 @@ export default function PayrollManager({
   }, [selectedPeriodObj?.periodId, selectedPeriodObj?.status]);
 
 
+  const resolveEmployeeWorkingDivisor = (emp: Employee): number => {
+    const sg = getEmployeeShiftGroup(emp, settings);
+    if (emp.workingDaysPerMonth && emp.workingDaysPerMonth > 0) return emp.workingDaysPerMonth;
+    return sg === "morning"
+      ? (settings?.morningDefaultDivisor || 20)
+      : (settings?.eveningDefaultDivisor || 22);
+  };
+
+  const resolvePaymentBasis = (emp: Employee, period?: PayrollPeriod | null): PaymentBasis => {
+    return period?.paymentBasis || emp?.paymentBasis || settings?.defaultPaymentBasis || "prorated_hours";
+  };
+
+  const formatPaymentBasisLabel = (basis?: PaymentBasis): string => {
+    if (basis === "daily_rate") return "Daily Rate (Days Present)";
+    if (basis === "fixed_cutoff") return "Fixed Semi-Monthly (−Abs/Late)";
+    return "Prorated Hours";
+  };
+
+  const isEmployeeTargetedInPeriod = (emp: Employee, period?: PayrollPeriod | null): boolean => {
+    if (!period) return true;
+    const empId = String(emp.id || "");
+    const empNum = String(emp.employeeNumber || "");
+    if (period.targetEmployeeIds && period.targetEmployeeIds.length > 0) {
+      const matched = period.targetEmployeeIds.includes(empId) || period.targetEmployeeIds.includes(empNum);
+      if (!matched) return false;
+    }
+    if (period.cutoffScope === "trainees_only") {
+      if (!isEmployeeInTraining(emp)) return false;
+    }
+    if (period.shiftFilter && period.shiftFilter !== "all") {
+      const sg = getEmployeeShiftGroup(emp, settings);
+      if (sg !== period.shiftFilter) return false;
+    }
+    return true;
+  };
+
+  const resolveTraineeCutoffOptionAndPay = (
+    emp: Employee | undefined,
+    period: PayrollPeriod | undefined,
+    monthlyAllow: number
+  ): { option: TraineePayoutOption; amount: number; alreadyAdvanced: number; note: string } => {
+    const empIdKey = String(emp?.id || "");
+    const empNumKey = String(emp?.employeeNumber || "");
+    const customMap = period?.traineeCustomPayouts || {};
+    const periodEntry = (empIdKey && customMap[empIdKey]) || (empNumKey && customMap[empNumKey]) || undefined;
+
+    if (periodEntry) {
+      const opt: TraineePayoutOption = periodEntry.option || "half";
+      const amt = Number.isFinite(Number(periodEntry.amount))
+        ? Math.max(0, Number(periodEntry.amount))
+        : opt === "full"
+        ? monthlyAllow
+        : opt === "half"
+        ? monthlyAllow / 2
+        : 0;
+      return {
+        option: opt,
+        amount: amt,
+        alreadyAdvanced: Math.max(0, Number(periodEntry.alreadyAdvanced || 0)),
+        note: periodEntry.note || ""
+      };
+    }
+
+    if (emp?.traineePayoutOption) {
+      const opt = emp.traineePayoutOption;
+      if (opt === "full") {
+        return { option: "full", amount: monthlyAllow, alreadyAdvanced: 0, note: emp.traineeAdvanceNote || "" };
+      }
+      if (opt === "half") {
+        return { option: "half", amount: monthlyAllow / 2, alreadyAdvanced: 0, note: emp.traineeAdvanceNote || "" };
+      }
+      const advTaken = Math.max(0, Number(emp.traineeAdvancedAmount ?? monthlyAllow));
+      return {
+        option: "advanced",
+        amount: Math.max(0, monthlyAllow - advTaken),
+        alreadyAdvanced: advTaken,
+        note: emp.traineeAdvanceNote || ""
+      };
+    }
+
+    if (period?.traineeAllowanceMode === "full_monthly") {
+      return { option: "full", amount: monthlyAllow, alreadyAdvanced: 0, note: "" };
+    }
+    if (period?.traineeAllowanceMode === "advanced") {
+      const defAmt = Math.max(0, Number(period.traineeDefaultAdvanceAmount ?? 0));
+      return {
+        option: "advanced",
+        amount: defAmt,
+        alreadyAdvanced: Math.max(0, monthlyAllow - defAmt),
+        note: ""
+      };
+    }
+    return { option: "half", amount: monthlyAllow / 2, alreadyAdvanced: 0, note: "" };
+  };
+
+  const handleUpdateTraineeRowPayout = async (
+    emp: Employee,
+    option: TraineePayoutOption,
+    customPay?: number,
+    alreadyAdvanced?: number,
+    note?: string
+  ) => {
+    const empKey = String(emp.id || emp.employeeNumber || "");
+    if (!empKey) return;
+    const monthlyAllow = emp.allowance && emp.allowance > 0 ? emp.allowance : 5000;
+    const advTaken =
+      option === "advanced"
+        ? Math.max(0, Number(alreadyAdvanced ?? emp.traineeAdvancedAmount ?? monthlyAllow))
+        : 0;
+    const payAmount =
+      option === "full"
+        ? monthlyAllow
+        : option === "half"
+        ? monthlyAllow / 2
+        : customPay !== undefined
+        ? Math.max(0, Number(customPay) || 0)
+        : Math.max(0, monthlyAllow - advTaken);
+    const cleanNote = (note ?? emp.traineeAdvanceNote ?? "").trim();
+
+    setSavingTraineePayoutKey(empKey);
+    if (emp.id) {
+      setCustomAllowanceOverrides((prev) => ({
+        ...prev,
+        [emp.id!]: payAmount
+      }));
+    }
+
+    try {
+      if (selectedPeriodObj?.id) {
+        const nextMap: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }> = {
+          ...(selectedPeriodObj.traineeCustomPayouts || {})
+        };
+        const entry: { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string } = {
+          option,
+          amount: payAmount
+        };
+        if (option === "advanced") {
+          entry.alreadyAdvanced = advTaken;
+        }
+        if (cleanNote) {
+          entry.note = cleanNote;
+        }
+        nextMap[empKey] = entry;
+
+        await updateDoc(doc(db, "payroll_periods", selectedPeriodObj.id), {
+          traineeCustomPayouts: nextMap
+        });
+      }
+
+      if (selectedPeriodObj?.periodId) {
+        const existingDraft = payrolls.find(
+          (py) =>
+            py.cutoffPeriodId === selectedPeriodObj.periodId &&
+            (py.employeeId === emp.id || py.employeeNumber === emp.employeeNumber) &&
+            py.status === "Draft"
+        );
+        if (existingDraft?.id) {
+          const newNet = Math.max(
+            0,
+            (existingDraft.basicSalary || 0) +
+              payAmount +
+              (existingDraft.otPay || 0) +
+              (existingDraft.nightDiffPay || 0) +
+              (existingDraft.paidLeavePay || 0) +
+              (existingDraft.birthdayLeavePay || 0) +
+              (existingDraft.extraDaysPay || 0) -
+              (existingDraft.deductions || 0) +
+              (existingDraft.additionalCashPay || 0) +
+              (existingDraft.thirteenthMonthPay || 0)
+          );
+          await updateDoc(doc(db, "payroll", existingDraft.id), {
+            allowance: parseFloat(payAmount.toFixed(2)),
+            finalSalary: parseFloat(newNet.toFixed(2)),
+            traineePayoutOption: option,
+            traineeAlreadyAdvanced: advTaken,
+            traineeAdvanceNote: cleanNote
+          });
+        }
+      }
+
+      setEditingTraineeAdvEmpKey(null);
+      const label =
+        option === "full"
+          ? `Full (${currency}${payAmount.toLocaleString()})`
+          : option === "half"
+          ? `Half (${currency}${payAmount.toLocaleString()})`
+          : `He Advanced (Due: ${currency}${payAmount.toLocaleString()})`;
+      showToast(`Updated ${emp.fullName}: ${label}`, "success");
+      onRefresh();
+    } catch (err) {
+      console.error("Failed to save trainee payout option:", err);
+      showToast("Could not update trainee payout mode.", "error");
+    } finally {
+      setSavingTraineePayoutKey(null);
+    }
+  };
+
+  const handleBulkSetTraineePayoutMode = async (option: TraineePayoutOption) => {
+    if (!selectedPeriodObj?.id) return;
+    const modeValue: "full_monthly" | "cutoff_half" | "advanced" =
+      option === "full" ? "full_monthly" : option === "half" ? "cutoff_half" : "advanced";
+
+    const nextMap: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }> = {
+      ...(selectedPeriodObj.traineeCustomPayouts || {})
+    };
+    const nextOverrides = { ...customAllowanceOverrides };
+
+    const traineeEmps = employees.filter(
+      (e) =>
+        isEmployeeInTraining(e) &&
+        currentPayrollList.some((p) => p.employeeId === e.id || p.employeeNumber === e.employeeNumber)
+    );
+
+    try {
+      for (const emp of traineeEmps) {
+        const monthlyAllow = emp.allowance && emp.allowance > 0 ? emp.allowance : 5000;
+        const empKey = String(emp.id || emp.employeeNumber || "");
+        const advTaken = option === "advanced" ? monthlyAllow : 0;
+        const payAmt = option === "full" ? monthlyAllow : option === "half" ? monthlyAllow / 2 : 0;
+        nextMap[empKey] = {
+          option,
+          amount: payAmt,
+          ...(option === "advanced" ? { alreadyAdvanced: advTaken } : {})
+        };
+        if (emp.id) {
+          nextOverrides[emp.id] = payAmt;
+        }
+        const existingDraft = payrolls.find(
+          (py) =>
+            py.cutoffPeriodId === selectedPeriodObj.periodId &&
+            (py.employeeId === emp.id || py.employeeNumber === emp.employeeNumber) &&
+            py.status === "Draft"
+        );
+        if (existingDraft?.id) {
+          const newNet = Math.max(
+            0,
+            (existingDraft.basicSalary || 0) +
+              payAmt +
+              (existingDraft.otPay || 0) +
+              (existingDraft.nightDiffPay || 0) +
+              (existingDraft.paidLeavePay || 0) +
+              (existingDraft.birthdayLeavePay || 0) +
+              (existingDraft.extraDaysPay || 0) -
+              (existingDraft.deductions || 0) +
+              (existingDraft.additionalCashPay || 0) +
+              (existingDraft.thirteenthMonthPay || 0)
+          );
+          await updateDoc(doc(db, "payroll", existingDraft.id), {
+            allowance: parseFloat(payAmt.toFixed(2)),
+            finalSalary: parseFloat(newNet.toFixed(2)),
+            traineePayoutOption: option,
+            traineeAlreadyAdvanced: advTaken
+          });
+        }
+      }
+
+      await updateDoc(doc(db, "payroll_periods", selectedPeriodObj.id), {
+        traineeAllowanceMode: modeValue,
+        traineeDefaultAdvanceAmount: 0,
+        traineeCustomPayouts: nextMap
+      });
+      setCustomAllowanceOverrides(nextOverrides);
+      showToast(
+        option === "full"
+          ? "Set all trainees in cutoff to Full (₱5,000)."
+          : option === "half"
+          ? "Set all trainees in cutoff to Half (₱2,500)."
+          : "Set all trainees in cutoff to He Advanced (₱0 due).",
+        "success"
+      );
+      onRefresh();
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to update trainee payout mode.", "error");
+    }
+  };
+
+  const applyTraineeAdvanceCutoffPreset = () => {
+    const today = getBusinessDate();
+    const activeTrainees = employees.filter(e => isEmployeeInTraining(e) && e.status === "Active");
+    const finishingTrainees = activeTrainees.filter(e => {
+      const tp = getTrainingProgress(e, today);
+      return tp.isFinishingThisWeek || tp.isCompleted;
+    });
+    const chosenTrainees = finishingTrainees.length > 0 ? finishingTrainees : activeTrainees;
+    const progressList = chosenTrainees.map(e => getTrainingProgress(e, today));
+    const sampleTp = progressList[0] || getTrainingProgress(undefined, today);
+    const earliestStart = progressList.length > 0
+      ? [...progressList].sort((a, b) => a.startDate.localeCompare(b.startDate))[0].startDate
+      : sampleTp.weekStartDate;
+    const latestEnd = progressList.length > 0
+      ? [...progressList].sort((a, b) => b.endDate.localeCompare(a.endDate))[0].endDate
+      : sampleTp.weekEndDate;
+
+    setPeriodName(
+      finishingTrainees.length > 0
+        ? `Advance Trainee Cutoff (Completing ${sampleTp.weekStartDate} to ${sampleTp.weekEndDate})`
+        : `Advance Trainee Payroll (${earliestStart} to ${latestEnd})`
+    );
+    setPeriodStart(earliestStart);
+    setPeriodEnd(latestEnd);
+    setPeriodRelease(today);
+    setPeriodCutoffScope("trainees_only");
+    setPeriodIsAdvance(true);
+    setPeriodTraineeAllowanceMode("full_monthly");
+    setPeriodTraineeDefaultAdvanceAmt(0);
+    const initialCustom: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }> = {};
+    chosenTrainees.forEach(e => {
+      const empKey = String(e.id || e.employeeNumber);
+      const monthlyAllow = e.allowance && e.allowance > 0 ? e.allowance : 5000;
+      const opt: TraineePayoutOption = e.traineePayoutOption || "full";
+      const advTaken = opt === "advanced" ? Math.max(0, Number(e.traineeAdvancedAmount ?? monthlyAllow)) : 0;
+      const amt = opt === "full" ? monthlyAllow : opt === "half" ? monthlyAllow / 2 : Math.max(0, monthlyAllow - advTaken);
+      initialCustom[empKey] = {
+        option: opt,
+        amount: amt,
+        ...(opt === "advanced" ? { alreadyAdvanced: advTaken } : {}),
+        ...(e.traineeAdvanceNote ? { note: e.traineeAdvanceNote } : {})
+      };
+    });
+    setPeriodTraineeCustomPayouts(initialCustom);
+    setPeriodSelectedEmpIds(chosenTrainees.map(e => String(e.id || e.employeeNumber)));
+    setPeriodNotes("Advance training completion payroll sheet for Boss disbursement");
+    setNewPeriodEnableNightDiff(false);
+    setNewPeriodEnableOT125(false);
+  };
+
   // 1. Create a custom cutoff period schedule
   const handleCreatePeriod = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!periodName || !periodStart || !periodEnd) return;
 
+    if ((periodCutoffScope === "trainees_only" || periodCutoffScope === "custom") && periodSelectedEmpIds.length === 0) {
+      const hasAnyTrainee = periodCutoffScope === "trainees_only" && employees.some(emp => isEmployeeInTraining(emp) && emp.status === "Active");
+      if (!hasAnyTrainee) {
+        showToast("Please select at least one trainee or employee for this targeted cutoff.", "error");
+        return;
+      }
+    }
+
     try {
+      const newPeriodId = "cutoff-" + Math.floor(1000 + Math.random() * 9000);
+      const cleanCustomPayouts: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }> = {};
+      Object.entries(periodTraineeCustomPayouts).forEach(([k, v]) => {
+        if (!v) return;
+        const entry: { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string } = {
+          option: v.option,
+          amount: Math.max(0, Number(v.amount) || 0)
+        };
+        if (v.alreadyAdvanced !== undefined) entry.alreadyAdvanced = Math.max(0, Number(v.alreadyAdvanced) || 0);
+        if (v.note && v.note.trim()) entry.note = v.note.trim();
+        cleanCustomPayouts[k] = entry;
+      });
+
       const payload: Omit<PayrollPeriod, "id"> = {
-        periodId: "cutoff-" + Math.floor(1000 + Math.random() * 9000),
+        periodId: newPeriodId,
         name: periodName.trim(),
         startDate: periodStart,
         endDate: periodEnd,
@@ -613,21 +994,41 @@ export default function PayrollManager({
         enableNightDiff: newPeriodEnableNightDiff,
         enableOT125: newPeriodEnableOT125,
         nightDiffRate: 0.10,
-        otRateMultiplier: 1.25
+        otRateMultiplier: 1.25,
+        cutoffScope: periodCutoffScope,
+        shiftFilter: periodShiftFilter,
+        paymentBasis: periodPaymentBasis,
+        isAdvancePayroll: periodIsAdvance,
+        traineeAllowanceMode: periodTraineeAllowanceMode,
+        ...(periodTraineeAllowanceMode === "advanced" ? { traineeDefaultAdvanceAmount: Math.max(0, Number(periodTraineeDefaultAdvanceAmt) || 0) } : {}),
+        ...(Object.keys(cleanCustomPayouts).length > 0 ? { traineeCustomPayouts: cleanCustomPayouts } : {}),
+        ...(periodSelectedEmpIds.length > 0 ? { targetEmployeeIds: periodSelectedEmpIds } : {}),
+        ...(periodNotes.trim() ? { payrollNotes: periodNotes.trim() } : {})
       };
 
       await addDoc(collection(db, "payroll_periods"), payload);
       setIsPeriodModalOpen(false);
+      setSelectedPeriodId(newPeriodId);
       setPeriodName("");
       setPeriodStart("");
       setPeriodEnd("");
       setPeriodRelease("");
       setNewPeriodEnableNightDiff(true);
       setNewPeriodEnableOT125(true);
+      setPeriodCutoffScope("all");
+      setPeriodShiftFilter("all");
+      setPeriodPaymentBasis(settings?.defaultPaymentBasis || "prorated_hours");
+      setPeriodIsAdvance(false);
+      setPeriodTraineeAllowanceMode("cutoff_half");
+      setPeriodTraineeDefaultAdvanceAmt(0);
+      setPeriodTraineeCustomPayouts({});
+      setPeriodSelectedEmpIds([]);
+      setPeriodNotes("");
+      showToast(`Created cutoff "${payload.name}"${payload.isAdvancePayroll ? " (Advance Sheet ready!)" : "."}`, "success");
       onRefresh();
     } catch (err) {
       console.error(err);
-      alert("Error creating payroll cutoff cycle.");
+      showToast("Error creating payroll cutoff cycle.", "error");
     }
   };
 
@@ -643,7 +1044,7 @@ export default function PayrollManager({
       onRefresh();
     } catch (err) {
       console.error("Error toggling night diff:", err);
-      alert("Failed to update cutoff night differential setting.");
+      showToast("Failed to update cutoff night differential setting.", "error");
     }
   };
 
@@ -659,7 +1060,44 @@ export default function PayrollManager({
       onRefresh();
     } catch (err) {
       console.error("Error toggling OT 125%:", err);
-      alert("Failed to update cutoff overtime setting.");
+      showToast("Failed to update cutoff overtime setting.", "error");
+    }
+  };
+
+  // Switch active cutoff payment calculation mode (Prorated Hours / Daily Rate / Fixed Cutoff)
+  const toggleCutoffPaymentBasis = async (basis: PaymentBasis) => {
+    if (!selectedPeriodObj?.id) return;
+    try {
+      await updateDoc(doc(db, "payroll_periods", selectedPeriodObj.id), {
+        paymentBasis: basis
+      });
+      showToast(`Switched cutoff payment mode to ${formatPaymentBasisLabel(basis)}.`, "success");
+      onRefresh();
+    } catch (err) {
+      console.error("Error updating cutoff payment mode:", err);
+      showToast("Failed to update cutoff payment mode.", "error");
+    }
+  };
+
+  // Switch active cutoff shift target filter (All / Morning / Evening)
+  const toggleCutoffShiftFilter = async (shiftFilter: "all" | "morning" | "evening") => {
+    if (!selectedPeriodObj?.id) return;
+    try {
+      await updateDoc(doc(db, "payroll_periods", selectedPeriodObj.id), {
+        shiftFilter
+      });
+      showToast(
+        shiftFilter === "morning"
+          ? "Cutoff scoped to Morning Shift staff (Mon–Fri)."
+          : shiftFilter === "evening"
+          ? "Cutoff scoped to Evening Shift staff (Mon–Sat)."
+          : "Cutoff restored to All Shifts.",
+        "success"
+      );
+      onRefresh();
+    } catch (err) {
+      console.error("Error updating cutoff shift scope:", err);
+      showToast("Failed to update cutoff shift filter.", "error");
     }
   };
 
@@ -680,8 +1118,11 @@ export default function PayrollManager({
         r => r.status === "Approved" && r.startDate <= period.endDate && r.endDate >= period.startDate
       );
 
-      // Fetch employees to run compilation - Active staff + Inactive/Resigned staff who worked/have records in this cutoff
+      // Fetch employees to run compilation - Scoped if Advance/Trainee-only cutoff, else Active + non-active with records
       const cutoffStaff = employees.filter(emp => {
+        if (!isEmployeeTargetedInPeriod(emp, period)) return false;
+        if (period.targetEmployeeIds && period.targetEmployeeIds.length > 0) return true;
+        if (period.cutoffScope === "trainees_only") return emp.status === "Active" || isEmployeeInTraining(emp);
         if (emp.status === "Active") return true;
         const empId = String(emp.id || "");
         const empNum = String(emp.employeeNumber || "");
@@ -747,16 +1188,14 @@ export default function PayrollManager({
         const unpaidLeaveDays = new Set<string>();
 
         empLeaves.forEach(req => {
-          let current = new Date(req.startDate);
-          const end = new Date(req.endDate);
+          let current = new Date(req.startDate + "T12:00:00");
+          const end = new Date(req.endDate + "T12:00:00");
           while (current <= end) {
-            const day = current.getDay();
-            if (day !== 0 && day !== 6) { // Monday to Friday
-              const y = current.getFullYear();
-              const m = String(current.getMonth() + 1).padStart(2, '0');
-              const d = String(current.getDate()).padStart(2, '0');
-              const dateStr = `${y}-${m}-${d}`;
-              
+            const y = current.getFullYear();
+            const m = String(current.getMonth() + 1).padStart(2, '0');
+            const d = String(current.getDate()).padStart(2, '0');
+            const dateStr = `${y}-${m}-${d}`;
+            if (isEmployeeScheduledWorkingDay(emp, dateStr, settings)) {
               if (dateStr >= period.startDate && dateStr <= period.endDate) {
                 if (req.type === "Paid Leave") paidLeaveDays.add(dateStr);
                 else if (req.type === "Birthday Leave") bdayLeaveDays.add(dateStr);
@@ -807,6 +1246,7 @@ export default function PayrollManager({
              existing.hoursWorked = (existing.hoursWorked || 0) + (log.hoursWorked || 0);
              existing.otHours = (existing.otHours || 0) + (log.otHours || 0);
              existing.lateMinutes = Math.max((existing.lateMinutes || 0), effectiveLate);
+             existing.isNightShiftAssignment = Boolean(existing.isNightShiftAssignment || log.isNightShiftAssignment);
          }
       });
       const empLogs = Array.from(logsByDate.values()).map(a => {
@@ -832,22 +1272,13 @@ export default function PayrollManager({
 
         // D. Formula computations
         
-        // Calculate Expected Working Days between period Start and End (excluding declared Company No Work Days)
-        const start = new Date(period.startDate);
-        const end = new Date(period.endDate);
-        let expectedDays = 0;
-        for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-          const day = d.getDay();
-          if (day !== 0 && day !== 6) { // 0 is Sunday, 6 is Saturday
-            const y = d.getFullYear();
-            const m = String(d.getMonth() + 1).padStart(2, '0');
-            const dayNum = String(d.getDate()).padStart(2, '0');
-            const dStr = `${y}-${m}-${dayNum}`;
-            if (!noWorkDateSet.has(dStr)) {
-              expectedDays++;
-            }
-          }
-        }
+        // Calculate Expected Working Days based on this employee's shift schedule (Morning Mon-Fri vs Evening Mon-Sat)
+        const empExpectedDates = getEmployeeExpectedWorkingDates(emp, period.startDate, period.endDate, noWorkDateSet, settings);
+        const expectedDays = empExpectedDates.length;
+        const empShiftGroup = getEmployeeShiftGroup(emp, settings);
+        const empShiftInfo = getEmployeeShiftSummaryLabel(emp, settings, period.startDate);
+        const empDivisor = resolveEmployeeWorkingDivisor(emp);
+        const activePaymentBasis = resolvePaymentBasis(emp, period);
         
         // Resolve employee's rate for this designated cutoff cycle (honors salary transitions)
         const empRate = getEmployeeRateForDate(emp, period.startDate);
@@ -855,11 +1286,14 @@ export default function PayrollManager({
           isEmployeeInTraining(emp) ||
           (empRate.salary === 0 && (empRate.reason?.toLowerCase().includes("training") ?? false));
 
+        const activeMonthlySalary = isTrainingCutoff
+          ? 0
+          : (empRate.isHistorical ? (empRate.salary ?? 0) : (empRate.salary || emp.salary || 0));
         const activeDailyRate = isTrainingCutoff
           ? 0
           : (empRate.isHistorical
               ? (empRate.dailyRate ?? 0)
-              : (empRate.dailyRate || emp.dailyRate || ((empRate.salary || emp.salary) ? (empRate.salary || emp.salary) / 22 : 0)));
+              : (empRate.dailyRate || emp.dailyRate || (activeMonthlySalary > 0 ? parseFloat((activeMonthlySalary / empDivisor).toFixed(2)) : 0)));
         const activeHourlyRate = activeDailyRate / 8;
 
         // Overtime rate: Strictly 0 for Training employees (No OT)
@@ -867,29 +1301,69 @@ export default function PayrollManager({
           ? 0
           : ((period.enableOT125 ?? false)
               ? parseFloat((activeHourlyRate * (period.otRateMultiplier ?? 1.25)).toFixed(2))
-              : (empRate.otRate || emp.otRate));
+              : (empRate.otRate || emp.otRate || parseFloat(activeHourlyRate.toFixed(2))));
 
-        // Paid leaves are compensated at full dailyRate (0 for trainees)
-        const paidLeavePay = isTrainingCutoff ? 0 : paidLeavesCount * activeDailyRate;
-        const bdayLeavePay = isTrainingCutoff ? 0 : bdayLeavesCount * activeDailyRate;
-        
         const totalWorkedHours = empLogs.reduce((sum, a) => sum + (a.hoursWorked || 0), 0);
-        const basicSalaryProrated = isTrainingCutoff ? 0 : totalWorkedHours * activeHourlyRate;
         const effectiveOTHours = isTrainingCutoff ? 0 : totalOTHours;
         const otPay = isTrainingCutoff ? 0 : effectiveOTHours * activeOtRate;
 
-        // Philippine Night Shift Differential (Art. 86: 10% premium for 10 PM - 6 AM) - 0 for trainees
+        // Late & Absence tracking
+        const lateToAbsentCount = settings?.lateToAbsentCount || 3;
+        const totalLates = empLogs.filter(a => {
+          const isLeave = a.status === "Paid Leave" || a.status === "Birthday Leave" || (typeof a.status === "string" && a.status.toLowerCase().includes("leave"));
+          if (isLeave || a.isLateExcused) return false;
+          return ((a.lateMinutes && a.lateMinutes > 0) || a.status === "Late");
+        }).length;
+        const enableAutoConvert = settings?.enableAutoConvertLate ?? true;
+        const convertedAbsences = enableAutoConvert ? Math.floor(totalLates / lateToAbsentCount) : 0;
+        const remainingLates = enableAutoConvert ? totalLates % lateToAbsentCount : totalLates;
+
+        const effectivePresentDays = presentLogs.length;
+        const totalEffectiveDays = effectivePresentDays + paidLeavesCount + bdayLeavesCount;
+        const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
+        const actualAbsencesToDeduct = absentLogsCount + unloggedDays;
+        const minuteRate = activeDailyRate / 8 / 60;
+        const enableLateDeduct = settings?.enableLateDeduction ?? true;
+
+        // Shift & Mode-based Basic Pay, Leaves, and Deductions
+        let basicSalaryComputed = 0;
+        let paidLeavePay = 0;
+        let bdayLeavePay = 0;
+        let absentDeduction = 0;
+        let convertedAbsentDeduction = 0;
+        let lateDeduction = 0;
+
+        if (!isTrainingCutoff) {
+          if (activePaymentBasis === "daily_rate") {
+            basicSalaryComputed = presentLogs.length * activeDailyRate;
+            paidLeavePay = paidLeavesCount * activeDailyRate;
+            bdayLeavePay = bdayLeavesCount * activeDailyRate;
+            lateDeduction = enableLateDeduct ? totalLateMinutes * minuteRate : 0;
+          } else if (activePaymentBasis === "fixed_cutoff") {
+            basicSalaryComputed = activeMonthlySalary > 0 ? activeMonthlySalary / 2 : expectedDays * activeDailyRate;
+            // Approved leaves protect fixed salary from absence deduction without adding double pay
+            absentDeduction = actualAbsencesToDeduct * activeDailyRate;
+            convertedAbsentDeduction = enableAutoConvert ? convertedAbsences * activeDailyRate : 0;
+            lateDeduction = enableLateDeduct ? totalLateMinutes * minuteRate : 0;
+          } else {
+            // Default: prorated_hours
+            basicSalaryComputed = totalWorkedHours * activeHourlyRate;
+            paidLeavePay = paidLeavesCount * activeDailyRate;
+            bdayLeavePay = bdayLeavesCount * activeDailyRate;
+          }
+        }
+
+        // Philippine Night Shift Differential (Art. 86: 10% premium for 10 PM - 6 AM) - 0 for trainees.
+        // Regular Morning Shift days pay 0h; Morning employees sent to Night Shift ALWAYS pay Night Diff.
         let totalNightDiffHours = 0;
         let nightDiffPay = 0;
-        if (period.enableNightDiff && !isTrainingCutoff) {
+        if (!isTrainingCutoff) {
           totalNightDiffHours = empLogs.reduce((sum, a) => {
-            const schedTimes = getScheduleTimesForLog(a, emp, settings);
-            const ndh = calculateNightDifferentialHours(
+            const ndh = calculatePayableNightDiffHoursForLog(
               a,
-              schedTimes.shiftStart,
-              schedTimes.shiftEnd,
-              schedTimes.breakStart,
-              schedTimes.breakEnd
+              emp,
+              settings,
+              Boolean(period.enableNightDiff)
             );
             return sum + ndh;
           }, 0);
@@ -897,29 +1371,22 @@ export default function PayrollManager({
           nightDiffPay = totalNightDiffHours * (activeHourlyRate * nsdRate);
         }
 
-        // Unlogged days are also absences for UI tracking
         let extraDaysPay = 0;
-        let effectivePresentDays = presentLogs.length;
-        const regularWorkedDaysLimit = Math.max(0, expectedDays - paidLeavesCount - bdayLeavesCount);
-        
-        const totalEffectiveDays = effectivePresentDays + paidLeavesCount + bdayLeavesCount;
-        const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
-        const actualAbsencesToDeduct = absentLogsCount + unloggedDays;
-        
-        // Deductions: set to 0 since basic pay is computed purely from hours worked
-        const absentDeduction = 0;
-        const minuteRate = activeDailyRate / 8 / 60;
-        const lateDeduction = 0;
 
-        // Standard allowance calculation: fixed monthly allowance / 2 per cutoff (Trainees = ₱5,000/mo -> ₱2,500/cutoff)
+        // Standard allowance calculation: fixed monthly allowance / 2 per cutoff (Trainees = ₱5,000/mo -> Full / Half / He Advanced)
         const resolvedMonthlyAllowance = isTrainingCutoff
           ? ((empRate.allowance ?? emp.allowance) > 0 ? (empRate.allowance ?? emp.allowance) : 5000)
           : (empRate.allowance ?? emp.allowance ?? 0);
+        const traineeResolved = isTrainingCutoff
+          ? resolveTraineeCutoffOptionAndPay(emp, period, resolvedMonthlyAllowance)
+          : null;
         let allowanceCutoff = 0;
         if (customAllowanceOverrides[emp.id || ""] !== undefined) {
           allowanceCutoff = customAllowanceOverrides[emp.id || ""];
         } else if (allowancePolicy === "Removed") {
           allowanceCutoff = 0;
+        } else if (isTrainingCutoff && traineeResolved) {
+          allowanceCutoff = traineeResolved.amount;
         } else {
           allowanceCutoff = resolvedMonthlyAllowance / 2;
         }
@@ -951,20 +1418,32 @@ export default function PayrollManager({
           }
         });
 
-        const extraDaysWorked = Math.max(0, (presentLogs.length + paidLeavesCount + bdayLeavesCount) - expectedDays);
-        const deductionsTotal = absentDeduction + lateDeduction + cashAdvanceDeduction;
+        const deductionsTotal = absentDeduction + convertedAbsentDeduction + lateDeduction + cashAdvanceDeduction;
 
         const finalSalary = Math.max(
           0,
-          basicSalaryProrated + allowanceCutoff + otPay + nightDiffPay + paidLeavePay + bdayLeavePay + extraDaysPay - deductionsTotal + additionalCashPay
+          basicSalaryComputed + allowanceCutoff + otPay + nightDiffPay + paidLeavePay + bdayLeavePay + extraDaysPay - deductionsTotal + additionalCashPay
         );
 
-        const payrollPayload: Partial<Payroll> = {
+        const breakHoursTotal = empLogs.reduce((sum, a) => {
+          let bHours = (a.accumulatedBreakSeconds || 0) / 3600;
+          if (bHours === 0 && a.breakStart && a.breakEnd) {
+            const getAdjustedMins = (tStr: string) => {
+              if (typeof tStr !== 'string') return 0;
+              const [h, m] = tStr.split(":").map(Number);
+              return h * 60 + (m || 0);
+            };
+            bHours = (getAdjustedMins(a.breakEnd) - getAdjustedMins(a.breakStart)) / 60;
+          }
+          return sum + (bHours > 0 ? bHours : 0);
+        }, 0);
+
+        const payrollPayload: Partial<Payroll> = cleanFirestoreData({
           employeeId: emp.id || "",
           employeeNumber: emp.employeeNumber,
           fullName: emp.fullName,
           cutoffPeriodId: period.periodId,
-          basicSalary: parseFloat((basicSalaryProrated || 0).toFixed(2)),
+          basicSalary: parseFloat((basicSalaryComputed || 0).toFixed(2)),
           dailyRate: activeDailyRate,
           allowance: parseFloat((allowanceCutoff || 0).toFixed(2)),
           allowanceDailyDeduction: 0,
@@ -973,6 +1452,13 @@ export default function PayrollManager({
           additionalCashNotes: debtsPaidInThisCutoff.map(d => d.label).join("; "),
           otPay: parseFloat((otPay || 0).toFixed(2)),
           otHours: effectiveOTHours,
+          workedHours: parseFloat((totalWorkedHours || 0).toFixed(2)),
+          presentDays: presentLogs.length,
+          actualAbsences: actualAbsencesToDeduct,
+          lateCount: totalLates,
+          convertedAbsences,
+          remainingLates,
+          breakHours: parseFloat((breakHoursTotal || 0).toFixed(2)),
           nightDiffHours: parseFloat((totalNightDiffHours || 0).toFixed(2)),
           nightDiffPay: parseFloat((nightDiffPay || 0).toFixed(2)),
           extraDaysPay: parseFloat((extraDaysPay || 0).toFixed(2)),
@@ -980,13 +1466,23 @@ export default function PayrollManager({
           birthdayLeavePay: parseFloat((bdayLeavePay || 0).toFixed(2)),
           deductions: parseFloat((deductionsTotal || 0).toFixed(2)),
           absentDeduction: parseFloat((absentDeduction || 0).toFixed(2)),
+          convertedAbsentDeduction: parseFloat((convertedAbsentDeduction || 0).toFixed(2)),
           lateDeduction: parseFloat((lateDeduction || 0).toFixed(2)),
           cashAdvanceDeduction: parseFloat((cashAdvanceDeduction || 0).toFixed(2)),
           finalSalary: parseFloat((finalSalary || 0).toFixed(2)),
+          shiftGroup: empShiftGroup,
+          shiftScheduleLabel: `${empShiftInfo.title} (${empShiftInfo.timeRange})`,
+          paymentBasis: activePaymentBasis,
+          scheduledWorkingDays: expectedDays,
           isTrainingPayroll: isTrainingCutoff,
+          ...(isTrainingCutoff && traineeResolved ? {
+            traineePayoutOption: traineeResolved.option,
+            traineeAlreadyAdvanced: traineeResolved.alreadyAdvanced,
+            ...(traineeResolved.note ? { traineeAdvanceNote: traineeResolved.note } : {})
+          } : {}),
           status: "Draft",
           generatedAt: new Date().toISOString()
-        };
+        });
 
         if (existing && existing.id) {
           await updateDoc(doc(db, "payroll", existing.id), payrollPayload);
@@ -1934,8 +2430,11 @@ Official electronic payroll notification. Printable payslip statement is accessi
       r => r.status === "Approved" && r.startDate <= selectedPeriodObj.endDate && r.endDate >= selectedPeriodObj.startDate
     );
 
-    // Eligible staff for this cutoff: Active staff + Inactive/Resigned staff with attendance, leaves, payroll, or boss cash/advances in this cutoff
+    // Eligible staff for this cutoff: Scoped if Advance/Trainee-only cutoff, else Active + non-active with records
     const cutoffStaff = employees.filter(emp => {
+      if (!isEmployeeTargetedInPeriod(emp, selectedPeriodObj)) return false;
+      if (selectedPeriodObj.targetEmployeeIds && selectedPeriodObj.targetEmployeeIds.length > 0) return true;
+      if (selectedPeriodObj.cutoffScope === "trainees_only") return emp.status === "Active" || isEmployeeInTraining(emp);
       if (emp.status === "Active") return true;
       const empId = String(emp.id || "");
       const empNum = String(emp.employeeNumber || "");
@@ -1978,32 +2477,36 @@ Official electronic payroll notification. Printable payslip statement is accessi
       return false;
     });
 
-    const expectedDays = getWorkingDaysInRange(selectedPeriodObj.startDate, selectedPeriodObj.endDate);
-    
     const lateToAbsentCount = settings.lateToAbsentCount || 3;
 
     return cutoffStaff.map(emp => {
       const empId = String(emp.id);
       const empNum = String(emp.employeeNumber);
       const empName = emp.fullName;
-      
+
+      const empExpectedDates = getEmployeeExpectedWorkingDates(emp, selectedPeriodObj.startDate, selectedPeriodObj.endDate, noWorkDateSet, settings);
+      const expectedDays = empExpectedDates.length;
+      const empShiftGroup = getEmployeeShiftGroup(emp, settings);
+      const empShiftInfo = getEmployeeShiftSummaryLabel(emp, settings, selectedPeriodObj.startDate);
+      const empDivisor = resolveEmployeeWorkingDivisor(emp);
+      const activePaymentBasis = resolvePaymentBasis(emp, selectedPeriodObj);
+
       const empLeaves = rangeLeaves.filter(r => r.employeeId === emp.id);
-      
+
       const paidLeaveDays = new Set<string>();
       const bdayLeaveDays = new Set<string>();
       const unpaidLeaveDays = new Set<string>();
 
       empLeaves.forEach(req => {
-        let current = new Date(req.startDate);
-        const end = new Date(req.endDate);
+        let current = new Date(req.startDate + "T12:00:00");
+        const end = new Date(req.endDate + "T12:00:00");
         while (current <= end) {
-          const day = current.getDay();
-          if (day !== 0 && day !== 6) { // Weekdays only
-            const y = current.getFullYear();
-            const m = String(current.getMonth() + 1).padStart(2, '0');
-            const d = String(current.getDate()).padStart(2, '0');
-            const dateStr = `${y}-${m}-${d}`;
-            
+          const y = current.getFullYear();
+          const m = String(current.getMonth() + 1).padStart(2, '0');
+          const d = String(current.getDate()).padStart(2, '0');
+          const dateStr = `${y}-${m}-${d}`;
+
+          if (isEmployeeScheduledWorkingDay(emp, dateStr, settings)) {
             if (dateStr >= selectedPeriodObj.startDate && dateStr <= selectedPeriodObj.endDate) {
               if (req.type === "Paid Leave") paidLeaveDays.add(dateStr);
               else if (req.type === "Birthday Leave") bdayLeaveDays.add(dateStr);
@@ -2015,7 +2518,6 @@ Official electronic payroll notification. Printable payslip statement is accessi
       });
 
       const approvedLeaveDates = new Set([...paidLeaveDays, ...bdayLeaveDays, ...unpaidLeaveDays]);
-      
 
       let rawEmpLogs = rangeAttendance.filter(a => {
         const aId = String(a.employeeId);
@@ -2024,7 +2526,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         if (isMatched && approvedLeaveDates.has(a.date)) {
           return false;
         }
-        
+
         if (isMatched && (a.status === "Paid Leave" || a.status === "Birthday Leave" || (typeof a.status === "string" && a.status.toLowerCase().includes("leave")))) {
           if (a.status === "Birthday Leave") {
             bdayLeaveDays.add(a.date);
@@ -2054,6 +2556,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
              existing.hoursWorked = (existing.hoursWorked || 0) + (log.hoursWorked || 0);
              existing.otHours = (existing.otHours || 0) + (log.otHours || 0);
              existing.lateMinutes = Math.max((existing.lateMinutes || 0), effectiveLate);
+             existing.isNightShiftAssignment = Boolean(existing.isNightShiftAssignment || log.isNightShiftAssignment);
          }
       });
       const empLogs = Array.from(logsByDate2.values()).map(a => {
@@ -2072,17 +2575,17 @@ Official electronic payroll notification. Printable payslip statement is accessi
 
       const presentLogs = empLogs.filter(a => a.status !== "Absent");
       const absentLogsCount = empLogs.filter(a => a.status === "Absent" && !approvedLeaveDates.has(a.date) && !noWorkDateSet.has(a.date)).length;
-      
+
       const totalOTHours = empLogs.reduce((sum, a) => sum + (a.otHours || 0), 0);
       const totalLateMinutes = empLogs.reduce((sum, a) => sum + (a.lateMinutes || 0), 0);
-      
+
       // Late Policy Conversion - Exclude all leaves from being counted as late
       const totalLates = empLogs.filter(a => {
         const isLeave = a.status === "Paid Leave" || a.status === "Birthday Leave" || (typeof a.status === "string" && a.status.toLowerCase().includes("leave"));
         if (isLeave || a.isLateExcused) return false;
         return ((a.lateMinutes && a.lateMinutes > 0) || a.status === "Late");
       }).length;
-      
+
       const enableAutoConvert = settings?.enableAutoConvertLate ?? true;
       const convertedAbsences = enableAutoConvert ? Math.floor(totalLates / lateToAbsentCount) : 0;
       const remainingLates = enableAutoConvert ? totalLates % lateToAbsentCount : totalLates;
@@ -2093,11 +2596,14 @@ Official electronic payroll notification. Printable payslip statement is accessi
         isEmployeeInTraining(emp) ||
         (empRate.salary === 0 && (empRate.reason?.toLowerCase().includes("training") ?? false));
 
+      const activeMonthlySalary = isTrainingCutoff
+        ? 0
+        : (empRate.isHistorical ? (empRate.salary ?? 0) : (empRate.salary || emp.salary || 0));
       const activeDailyRate = isTrainingCutoff
         ? 0
         : (empRate.isHistorical
             ? (empRate.dailyRate ?? 0)
-            : (empRate.dailyRate || emp.dailyRate || ((empRate.salary || emp.salary) ? (empRate.salary || emp.salary) / 22 : 0)));
+            : (empRate.dailyRate || emp.dailyRate || (activeMonthlySalary > 0 ? parseFloat((activeMonthlySalary / empDivisor).toFixed(2)) : 0)));
       const activeHourlyRate = activeDailyRate / 8;
 
       // Overtime rate: Strictly 0 for Training employees (No OT)
@@ -2105,57 +2611,79 @@ Official electronic payroll notification. Printable payslip statement is accessi
         ? 0
         : ((selectedPeriodObj?.enableOT125 ?? false)
             ? parseFloat((activeHourlyRate * (selectedPeriodObj?.otRateMultiplier ?? 1.25)).toFixed(2))
-            : (empRate.otRate || emp.otRate));
+            : (empRate.otRate || emp.otRate || parseFloat(activeHourlyRate.toFixed(2))));
 
-      const paidLeavePay = isTrainingCutoff ? 0 : paidLeavesCount * activeDailyRate;
-      const bdayLeavePay = isTrainingCutoff ? 0 : bdayLeavesCount * activeDailyRate;
-      
       const totalWorkedHours = empLogs.reduce((sum, a) => sum + (a.hoursWorked || 0), 0);
-      const basicSalaryProrated = isTrainingCutoff ? 0 : totalWorkedHours * activeHourlyRate;
       const effectiveOTHours = isTrainingCutoff ? 0 : totalOTHours;
       const otPay = isTrainingCutoff ? 0 : effectiveOTHours * activeOtRate;
 
-      // Philippine Night Shift Differential (Art. 86: 10% premium for 10 PM - 6 AM) - 0 for trainees
+      const effectivePresentDays = presentLogs.length;
+      const totalEffectiveDays = effectivePresentDays + paidLeavesCount + bdayLeavesCount;
+      const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
+      const actualAbsencesToDeduct = absentLogsCount + unloggedDays;
+      const enableLateDeduct = settings?.enableLateDeduction ?? true;
+      const minuteRate = activeDailyRate / 8 / 60;
+
+      // Shift & Mode-based Basic Pay, Leaves, and Deductions
+      let basicSalaryComputed = 0;
+      let paidLeavePay = 0;
+      let bdayLeavePay = 0;
+      let absentDeduction = 0;
+      let convertedAbsentDeduction = 0;
+      let lateDeduction = 0;
+
+      if (!isTrainingCutoff) {
+        if (activePaymentBasis === "daily_rate") {
+          basicSalaryComputed = presentLogs.length * activeDailyRate;
+          paidLeavePay = paidLeavesCount * activeDailyRate;
+          bdayLeavePay = bdayLeavesCount * activeDailyRate;
+          lateDeduction = enableLateDeduct ? totalLateMinutes * minuteRate : 0;
+        } else if (activePaymentBasis === "fixed_cutoff") {
+          basicSalaryComputed = activeMonthlySalary > 0 ? activeMonthlySalary / 2 : expectedDays * activeDailyRate;
+          absentDeduction = actualAbsencesToDeduct * activeDailyRate;
+          convertedAbsentDeduction = enableAutoConvert ? convertedAbsences * activeDailyRate : 0;
+          lateDeduction = enableLateDeduct ? totalLateMinutes * minuteRate : 0;
+        } else {
+          basicSalaryComputed = totalWorkedHours * activeHourlyRate;
+          paidLeavePay = paidLeavesCount * activeDailyRate;
+          bdayLeavePay = bdayLeavesCount * activeDailyRate;
+        }
+      }
+
+      // Philippine Night Shift Differential (Art. 86: 10% premium for 10 PM - 6 AM) - 0 for trainees.
+      // Regular Morning Shift days pay 0h; Morning employees sent to Night Shift ALWAYS pay Night Diff.
       let totalNightDiffHours = 0;
       let nightDiffPay = 0;
-      if (selectedPeriodObj?.enableNightDiff && !isTrainingCutoff) {
+      if (!isTrainingCutoff) {
         totalNightDiffHours = empLogs.reduce((sum, a) => {
-          const schedTimes = getScheduleTimesForLog(a, emp, settings);
-          const ndh = calculateNightDifferentialHours(
+          const ndh = calculatePayableNightDiffHoursForLog(
             a,
-            schedTimes.shiftStart,
-            schedTimes.shiftEnd,
-            schedTimes.breakStart,
-            schedTimes.breakEnd
+            emp,
+            settings,
+            Boolean(selectedPeriodObj?.enableNightDiff)
           );
           return sum + ndh;
         }, 0);
-        const nsdRate = selectedPeriodObj.nightDiffRate ?? 0.10;
+        const nsdRate = selectedPeriodObj?.nightDiffRate ?? 0.10;
         nightDiffPay = totalNightDiffHours * (activeHourlyRate * nsdRate);
       }
 
       let extraDaysPay = 0;
-      let effectivePresentDays = presentLogs.length;
-      
-      const totalEffectiveDays = effectivePresentDays + paidLeavesCount + bdayLeavesCount;
-      const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
-      const actualAbsencesToDeduct = absentLogsCount + unloggedDays;
-      const absentDeduction = 0;
-      const convertedAbsentDeduction = 0;
-      
-      const enableLateDeduct = settings?.enableLateDeduction ?? true;
-      const minuteRate = activeDailyRate / 8 / 60;
-      const lateDeduction = 0;
 
-      // Standard allowance calculation: fixed monthly allowance / 2 per cutoff (Trainees = ₱5,000/mo -> ₱2,500/cutoff)
+      // Standard allowance calculation: fixed monthly allowance / 2 per cutoff (Trainees = ₱5,000/mo -> Full / Half / He Advanced)
       const resolvedMonthlyAllowance = isTrainingCutoff
         ? ((empRate.allowance ?? emp.allowance) > 0 ? (empRate.allowance ?? emp.allowance) : 5000)
         : (empRate.allowance ?? emp.allowance ?? 0);
+      const traineeResolved = isTrainingCutoff
+        ? resolveTraineeCutoffOptionAndPay(emp, selectedPeriodObj, resolvedMonthlyAllowance)
+        : null;
       let allowanceCutoff = 0;
       if (customAllowanceOverrides[emp.id || ""] !== undefined) {
         allowanceCutoff = customAllowanceOverrides[emp.id || ""];
       } else if (allowancePolicy === "Removed") {
         allowanceCutoff = 0;
+      } else if (isTrainingCutoff && traineeResolved) {
+        allowanceCutoff = traineeResolved.amount;
       } else {
         allowanceCutoff = resolvedMonthlyAllowance / 2;
       }
@@ -2198,11 +2726,10 @@ Official electronic payroll notification. Printable payslip statement is accessi
       // Check if there's an existing draft to keep its ID and 13th month pay
       const existing = existingList.find(p => p.employeeId === emp.id);
 
-      const extraDaysWorked = Math.max(0, (presentLogs.length + paidLeavesCount + bdayLeavesCount) - expectedDays);
       const deductionsTotal = absentDeduction + convertedAbsentDeduction + lateDeduction + cashAdvanceDeduction;
       const finalSalary = Math.max(
-        0, 
-        basicSalaryProrated + allowanceCutoff + otPay + nightDiffPay + paidLeavePay + bdayLeavePay + extraDaysPay - deductionsTotal + additionalCashPay + (existing?.thirteenthMonthPay || 0)
+        0,
+        basicSalaryComputed + allowanceCutoff + otPay + nightDiffPay + paidLeavePay + bdayLeavePay + extraDaysPay - deductionsTotal + additionalCashPay + (existing?.thirteenthMonthPay || 0)
       );
 
       return {
@@ -2212,7 +2739,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         employeeNumber: emp.employeeNumber,
         fullName: emp.fullName,
         cutoffPeriodId: selectedPeriodId,
-        basicSalary: parseFloat((basicSalaryProrated || 0).toFixed(2)),
+        basicSalary: parseFloat((basicSalaryComputed || 0).toFixed(2)),
         dailyRate: activeDailyRate,
         allowance: parseFloat((allowanceCutoff || 0).toFixed(2)),
         allowanceDailyDeduction: 0,
@@ -2251,12 +2778,451 @@ Official electronic payroll notification. Printable payslip statement is accessi
           return sum + (bHours > 0 ? bHours : 0);
         }, 0),
         finalSalary: parseFloat((finalSalary || 0).toFixed(2)),
+        shiftGroup: empShiftGroup,
+        shiftScheduleLabel: `${empShiftInfo.title} (${empShiftInfo.timeRange})`,
+        paymentBasis: activePaymentBasis,
+        scheduledWorkingDays: expectedDays,
         isTrainingPayroll: isTrainingCutoff,
+        traineePayoutOption: isTrainingCutoff ? (traineeResolved?.option || existing?.traineePayoutOption) : undefined,
+        traineeAlreadyAdvanced: isTrainingCutoff ? (traineeResolved?.alreadyAdvanced ?? existing?.traineeAlreadyAdvanced ?? 0) : undefined,
+        traineeAdvanceNote: isTrainingCutoff ? (traineeResolved?.note || existing?.traineeAdvanceNote || "") : undefined,
         status: existing?.status || "Draft",
         generatedAt: existing?.generatedAt || new Date().toISOString()
       };
     });
-  }, [payrolls, selectedPeriodId, selectedPeriodObj, employees, attendance, requests, cashAdvances, bossDebts, noWorkDays, noWorkDateSet, allowancePolicy, customAllowanceOverrides, settings.lateToAbsentCount, settings.autoRecalculatePayroll]);
+  }, [payrolls, selectedPeriodId, selectedPeriodObj, employees, attendance, requests, cashAdvances, bossDebts, noWorkDays, noWorkDateSet, allowancePolicy, customAllowanceOverrides, settings]);
+
+  const displayedPayrollList = useMemo(() => {
+    const refDate = selectedPeriodObj?.endDate || getBusinessDate();
+    if (payrollTableFilter === "all") return currentPayrollList;
+    return currentPayrollList.filter((pr) => {
+      const emp = employees.find(
+        (e) =>
+          e.id === pr.employeeId ||
+          e.employeeNumber === pr.employeeNumber ||
+          (pr.fullName && e.fullName?.toLowerCase() === pr.fullName.toLowerCase())
+      );
+      if (payrollTableFilter === "morning" || payrollTableFilter === "evening") {
+        const sg = pr.shiftGroup || (emp ? getEmployeeShiftGroup(emp, settings) : "evening");
+        return sg === payrollTableFilter;
+      }
+      const isTrainee = Boolean(pr.isTrainingPayroll) || isEmployeeInTraining(emp);
+      if (!isTrainee) return false;
+      if (payrollTableFilter === "trainees") return true;
+      if (payrollTableFilter === "finishing_this_week" && emp) {
+        const tp = getTrainingProgress(emp, getBusinessDate());
+        const tpPeriod = getTrainingProgress(emp, refDate);
+        return tp.isFinishingThisWeek || tp.isCompleted || tpPeriod.isFinishingThisWeek;
+      }
+      return false;
+    });
+  }, [currentPayrollList, payrollTableFilter, employees, selectedPeriodObj?.endDate, settings]);
+
+  // Boss Trainee Advance Sheet computed rows & handlers
+  const traineeAdvanceSheetRows = useMemo(() => {
+    const todayStr = advanceSheetRefDate || getBusinessDate();
+    const list = employees.filter((emp) => {
+      const isTrainee = isEmployeeInTraining(emp);
+      if (advanceSheetScope === "custom") return emp.status === "Active" || isTrainee;
+      if (!isTrainee) return false;
+      if (emp.status !== "Active") {
+        return currentPayrollList.some(
+          (pr) => pr.employeeId === emp.id || pr.employeeNumber === emp.employeeNumber
+        );
+      }
+      if (advanceSheetScope === "finishing_this_week") {
+        const tp = getTrainingProgress(emp, todayStr);
+        const inSelectedCutoffRange = selectedPeriodObj
+          ? tp.endDate >= selectedPeriodObj.startDate && tp.endDate <= selectedPeriodObj.endDate
+          : false;
+        return tp.isFinishingThisWeek || tp.isCompleted || inSelectedCutoffRange;
+      }
+      return true;
+    });
+
+    return list.map((emp) => {
+      const empKey = String(emp.id || emp.employeeNumber);
+      const tp = getTrainingProgress(emp, todayStr);
+      const monthlyAllow = emp.allowance && emp.allowance > 0 ? emp.allowance : 5000;
+      const pr = currentPayrollList.find(
+        (p) => p.employeeId === emp.id || p.employeeNumber === emp.employeeNumber
+      );
+
+      const globalOption: TraineePayoutOption =
+        advanceSheetPayoutMode === "full_5000"
+          ? "full"
+          : advanceSheetPayoutMode === "cutoff_2500"
+          ? "half"
+          : advanceSheetPayoutMode === "he_advanced"
+          ? "advanced"
+          : pr?.traineePayoutOption || emp.traineePayoutOption || "full";
+
+      const payoutOption: TraineePayoutOption =
+        advanceSheetRowOptions[empKey] ?? globalOption;
+
+      const alreadyAdvanced =
+        advanceSheetAlreadyAdvanced[empKey] !== undefined
+          ? advanceSheetAlreadyAdvanced[empKey]
+          : payoutOption === "advanced"
+          ? Math.max(0, Number(emp.traineeAdvancedAmount ?? pr?.traineeAlreadyAdvanced ?? monthlyAllow))
+          : 0;
+
+      const defaultPayout =
+        payoutOption === "full"
+          ? monthlyAllow
+          : payoutOption === "half"
+          ? monthlyAllow / 2
+          : advanceSheetPayoutMode === "cutoff_net" && pr && advanceSheetRowOptions[empKey] === undefined && !emp.traineePayoutOption
+          ? pr.finalSalary ?? 0
+          : Math.max(0, monthlyAllow - alreadyAdvanced);
+
+      const advancePay =
+        advanceSheetCustomAmounts[empKey] !== undefined
+          ? advanceSheetCustomAmounts[empKey]
+          : defaultPayout;
+
+      const optionLabel =
+        payoutOption === "full"
+          ? "Full (₱5,000)"
+          : payoutOption === "half"
+          ? "Half (₱2,500)"
+          : alreadyAdvanced > 0
+          ? `He Advanced (₱${alreadyAdvanced.toLocaleString()} taken)`
+          : "He Advanced";
+
+      const isDoneThisWeek =
+        tp.isFinishingThisWeek ||
+        tp.isCompleted ||
+        Boolean(
+          selectedPeriodObj &&
+            tp.endDate >= selectedPeriodObj.startDate &&
+            tp.endDate <= selectedPeriodObj.endDate
+        );
+      const statusLabel = tp.isCompleted
+        ? "Training Completed"
+        : tp.isFinishingThisWeek
+        ? "Done This Week"
+        : `Wk ${tp.currentWeek}/${tp.totalWeeks}`;
+      const defaultNote =
+        advanceSheetCustomNotes[empKey] !== undefined
+          ? advanceSheetCustomNotes[empKey]
+          : payoutOption === "advanced"
+          ? `${emp.traineeAdvanceNote ? `${emp.traineeAdvanceNote} · ` : ""}Already advanced ₱${alreadyAdvanced.toLocaleString()} (Remaining due: ₱${Number(advancePay || 0).toLocaleString()})`
+          : isDoneThisWeek
+          ? `Completes ${tp.totalWeeks}-wk training on ${tp.endDate}`
+          : `Active Trainee (${tp.startDate} to ${tp.endDate})`;
+
+      return {
+        empKey,
+        emp,
+        tp,
+        pr,
+        monthlyAllow,
+        payoutOption,
+        optionLabel,
+        alreadyAdvanced,
+        advancePay,
+        isDoneThisWeek,
+        statusLabel,
+        note: defaultNote,
+        isSelected: advanceSheetSelectedIds[empKey] ?? true
+      };
+    });
+  }, [
+    employees,
+    advanceSheetScope,
+    advanceSheetRefDate,
+    advanceSheetPayoutMode,
+    advanceSheetSelectedIds,
+    advanceSheetRowOptions,
+    advanceSheetAlreadyAdvanced,
+    advanceSheetCustomAmounts,
+    advanceSheetCustomNotes,
+    currentPayrollList,
+    selectedPeriodObj
+  ]);
+
+  const selectedAdvanceRows = traineeAdvanceSheetRows.filter((r) => r.isSelected);
+  const totalAdvanceSheetPayable = selectedAdvanceRows.reduce((s, r) => s + (Number(r.advancePay) || 0), 0);
+
+  const handleOpenTraineeAdvanceSheet = () => {
+    const ref = getBusinessDate();
+    setAdvanceSheetRefDate(ref);
+    const activeTrainees = employees.filter((e) => isEmployeeInTraining(e) && e.status === "Active");
+    const finishing = activeTrainees.filter((e) => {
+      const tp = getTrainingProgress(e, ref);
+      const inCutoff = selectedPeriodObj
+        ? tp.endDate >= selectedPeriodObj.startDate && tp.endDate <= selectedPeriodObj.endDate
+        : false;
+      return tp.isFinishingThisWeek || tp.isCompleted || inCutoff;
+    });
+    const nextScope = finishing.length > 0 ? "finishing_this_week" : "all_trainees";
+    setAdvanceSheetScope(nextScope);
+    const nextSel: Record<string, boolean> = {};
+    const nextOpts: Record<string, TraineePayoutOption> = {};
+    const nextAdvTaken: Record<string, number> = {};
+    activeTrainees.forEach((e) => {
+      const empKey = String(e.id || e.employeeNumber);
+      const monthlyAllow = e.allowance && e.allowance > 0 ? e.allowance : 5000;
+      const resolved = resolveTraineeCutoffOptionAndPay(e, selectedPeriodObj, monthlyAllow);
+      if (e.traineePayoutOption || selectedPeriodObj?.traineeCustomPayouts?.[empKey]) {
+        nextOpts[empKey] = resolved.option;
+        if (resolved.option === "advanced") {
+          nextAdvTaken[empKey] = resolved.alreadyAdvanced;
+        }
+      }
+    });
+    (finishing.length > 0 ? finishing : activeTrainees).forEach((e) => {
+      nextSel[String(e.id || e.employeeNumber)] = true;
+    });
+    setAdvanceSheetSelectedIds(nextSel);
+    setAdvanceSheetRowOptions(nextOpts);
+    setAdvanceSheetAlreadyAdvanced(nextAdvTaken);
+    setAdvanceSheetCustomAmounts({});
+    setIsTraineeAdvanceSheetOpen(true);
+  };
+
+  const handleCopyTraineeSheetTSV = async () => {
+    if (selectedAdvanceRows.length === 0) {
+      showToast("Select at least one trainee to copy.", "error");
+      return;
+    }
+    const headers = [
+      "Employee ID",
+      "Employee Name",
+      "Program",
+      "Training Start",
+      "Training End",
+      "Status",
+      "Payout Option",
+      "Already Advanced",
+      "Basic Salary",
+      "OT Pay",
+      "Advance Allowance Pay",
+      "Net Payable",
+      "Notes"
+    ];
+    const rows = selectedAdvanceRows.map((r) => [
+      r.emp.employeeNumber,
+      r.emp.fullName,
+      `Trainee (${r.tp.totalWeeks} Wks)`,
+      r.tp.startDate,
+      r.tp.endDate,
+      r.statusLabel,
+      r.payoutOption === "full" ? "Full" : r.payoutOption === "half" ? "Half" : "He Advanced",
+      String(r.payoutOption === "advanced" ? r.alreadyAdvanced : 0),
+      "0",
+      "0",
+      String(r.advancePay),
+      String(r.advancePay),
+      r.note
+    ]);
+    const totalRow = [
+      "",
+      `TOTAL (${selectedAdvanceRows.length} Trainees)`,
+      "",
+      "",
+      "",
+      "FOR BOSS APPROVAL",
+      "",
+      String(selectedAdvanceRows.reduce((s, r) => s + (r.payoutOption === "advanced" ? r.alreadyAdvanced : 0), 0)),
+      "0",
+      "0",
+      String(totalAdvanceSheetPayable),
+      String(totalAdvanceSheetPayable),
+      selectedPeriodObj ? `Cutoff: ${selectedPeriodObj.name}` : `Ref Week: ${advanceSheetRefDate}`
+    ];
+    const tsv = [headers, ...rows, totalRow].map((line) => line.join("\t")).join("\n");
+    try {
+      await navigator.clipboard.writeText(tsv);
+      showToast(`Copied ${selectedAdvanceRows.length} trainee rows! Paste directly into Google Sheets.`, "success");
+    } catch {
+      showToast("Clipboard blocked — please use Download .CSV Sheet instead.", "error");
+    }
+  };
+
+  const handleDownloadTraineeSheetCSV = () => {
+    if (selectedAdvanceRows.length === 0) {
+      showToast("Select at least one trainee to export.", "error");
+      return;
+    }
+    const esc = (v: any) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = [
+      "Employee ID",
+      "Employee Name",
+      "Program",
+      "Training Start",
+      "Training End",
+      "Status",
+      "Payout Option",
+      "Already Advanced (PHP)",
+      "Basic Salary (PHP)",
+      "OT Pay (PHP)",
+      "Advance Allowance Payment (PHP)",
+      "Net Payable (PHP)",
+      "Notes"
+    ];
+    const rows = selectedAdvanceRows.map((r) => [
+      r.emp.employeeNumber,
+      r.emp.fullName,
+      `Trainee (${r.tp.totalWeeks} Weeks)`,
+      r.tp.startDate,
+      r.tp.endDate,
+      r.statusLabel,
+      r.payoutOption === "full" ? "Full" : r.payoutOption === "half" ? "Half" : "He Advanced",
+      (r.payoutOption === "advanced" ? Number(r.alreadyAdvanced) || 0 : 0).toFixed(2),
+      "0.00",
+      "0.00",
+      (Number(r.advancePay) || 0).toFixed(2),
+      (Number(r.advancePay) || 0).toFixed(2),
+      r.note
+    ]);
+    const totalRow = [
+      "",
+      `TOTAL PAYABLE (${selectedAdvanceRows.length} TRAINEES)`,
+      "",
+      "",
+      "",
+      "ADVANCE PAYROLL FOR BOSS",
+      "",
+      selectedAdvanceRows.reduce((s, r) => s + (r.payoutOption === "advanced" ? Number(r.alreadyAdvanced) || 0 : 0), 0).toFixed(2),
+      "0.00",
+      "0.00",
+      totalAdvanceSheetPayable.toFixed(2),
+      totalAdvanceSheetPayable.toFixed(2),
+      selectedPeriodObj ? `Cutoff: ${selectedPeriodObj.name}` : `Week of ${advanceSheetRefDate}`
+    ];
+    const csvContent = "\uFEFF" + [headers, ...rows, totalRow].map((line) => line.map(esc).join(",")).join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `Advance_Trainee_Payroll_Sheet_${advanceSheetRefDate || getBusinessDate()}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showToast(`Downloaded CSV Sheet (${selectedAdvanceRows.length} trainees) for Google Sheets / Excel!`, "success");
+  };
+
+  const handleDownloadTraineeAdvancePDF = () => {
+    if (selectedAdvanceRows.length === 0) {
+      showToast("Select at least one trainee to export.", "error");
+      return;
+    }
+    const pdf = new jsPDF("portrait", "mm", "a4");
+    const margin = 15;
+    let y = 15;
+
+    pdf.setFillColor(15, 23, 42);
+    pdf.rect(0, 0, 210, 38, "F");
+    pdf.setFillColor(245, 158, 11);
+    pdf.rect(0, 38, 210, 2, "F");
+
+    pdf.setTextColor(255, 255, 255);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(14);
+    pdf.text("OLIGARCH MEDIA GRAPHIC DESIGN STUDIO", margin, 17);
+
+    pdf.setFontSize(9.5);
+    pdf.setTextColor(253, 224, 71);
+    pdf.text("ADVANCE TRAINEE PAYROLL SHEET (FOR BOSS APPROVAL)", margin, 24);
+
+    pdf.setFontSize(8);
+    pdf.setTextColor(226, 232, 240);
+    const subtitle = selectedPeriodObj
+      ? `CUTOFF: ${selectedPeriodObj.name.toUpperCase()} (${selectedPeriodObj.startDate} to ${selectedPeriodObj.endDate})`
+      : `TRAINING COMPLETION WEEK REF: ${advanceSheetRefDate}`;
+    pdf.text(subtitle, margin, 31);
+
+    y = 48;
+    pdf.setFillColor(248, 250, 252);
+    pdf.setDrawColor(226, 232, 240);
+    pdf.rect(margin, y, 86, 22, "FD");
+    pdf.rect(margin + 94, y, 86, 22, "FD");
+
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text("TOTAL ADVANCE CAPITAL REQUEST", margin + 4, y + 6);
+    pdf.setFontSize(13);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(`PHP ${totalAdvanceSheetPayable.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, margin + 4, y + 16);
+
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text("TRAINEES IN THIS DISBURSEMENT", margin + 98, y + 6);
+    pdf.setFontSize(13);
+    pdf.setTextColor(180, 83, 9);
+    pdf.text(`${selectedAdvanceRows.length} Trainee(s) · Fixed Allowance Only`, margin + 98, y + 16);
+
+    y += 30;
+    pdf.setFillColor(15, 23, 42);
+    pdf.rect(margin, y, 180, 8, "F");
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(255, 255, 255);
+    pdf.text("ID", margin + 2, y + 5.3);
+    pdf.text("TRAINEE NAME", margin + 15, y + 5.3);
+    pdf.text("TRAINING DATES", margin + 62, y + 5.3);
+    pdf.text("OPTION", margin + 106, y + 5.3);
+    pdf.text("OT", margin + 142, y + 5.3, { align: "right" });
+    pdf.text("PAYABLE", margin + 178, y + 5.3, { align: "right" });
+    y += 8;
+
+    selectedAdvanceRows.forEach((r) => {
+      if (y > 265) {
+        pdf.addPage();
+        y = 20;
+      }
+      pdf.setDrawColor(226, 232, 240);
+      pdf.line(margin, y + 10, margin + 180, y + 10);
+
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(8);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(`#${r.emp.employeeNumber}`, margin + 2, y + 4.5);
+      const dispName = r.emp.fullName.length > 23 ? r.emp.fullName.slice(0, 21) + "..." : r.emp.fullName;
+      pdf.text(dispName, margin + 15, y + 4.5);
+
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(`${r.tp.startDate} to ${r.tp.endDate}`, margin + 62, y + 4.5);
+      const optShort = r.payoutOption === "full" ? "Full (5k)" : r.payoutOption === "half" ? "Half (2.5k)" : `He Adv (-${r.alreadyAdvanced})`;
+      pdf.text(optShort, margin + 106, y + 4.5);
+      pdf.text("PHP 0", margin + 142, y + 4.5, { align: "right" });
+
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(8);
+      pdf.setTextColor(22, 163, 74);
+      pdf.text(`PHP ${(Number(r.advancePay) || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`, margin + 178, y + 4.5, { align: "right" });
+
+      pdf.setFont("helvetica", "italic");
+      pdf.setFontSize(6.8);
+      pdf.setTextColor(100, 116, 139);
+      pdf.text(`${r.statusLabel} · ${r.note.slice(0, 72)}`, margin + 15, y + 8.5);
+      y += 10;
+    });
+
+    y += 8;
+    pdf.setFillColor(241, 245, 249);
+    pdf.rect(margin, y, 180, 9, "F");
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(9);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text("TOTAL ADVANCE TRAINEE PAYROLL TO RELEASE:", margin + 4, y + 6);
+    pdf.text(`PHP ${totalAdvanceSheetPayable.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, margin + 176, y + 6, { align: "right" });
+
+    y += 18;
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text("Prepared by: ___________________________", margin, y);
+    pdf.text("Approved by Boss: ___________________________", margin + 100, y);
+
+    pdf.save(`Advance_Trainee_Payroll_Boss_${advanceSheetRefDate || getBusinessDate()}.pdf`);
+    showToast("Downloaded Boss Advance Trainee PDF!", "success");
+  };
 
   // Administrative cumulative metrics calculations
   const totalBasic = currentPayrollList.reduce((sum, p) => sum + (p.basicSalary || 0), 0);
@@ -2282,6 +3248,9 @@ Official electronic payroll notification. Printable payslip statement is accessi
     );
 
     const cutoffStaff = employees.filter(emp => {
+      if (!isEmployeeTargetedInPeriod(emp, selectedPeriodObj)) return false;
+      if (selectedPeriodObj.targetEmployeeIds && selectedPeriodObj.targetEmployeeIds.length > 0) return true;
+      if (selectedPeriodObj.cutoffScope === "trainees_only") return emp.status === "Active" || isEmployeeInTraining(emp);
       if (emp.status === "Active") return true;
       const empId = String(emp.id || "");
       const empNum = String(emp.employeeNumber || "");
@@ -2310,9 +3279,6 @@ Official electronic payroll notification. Printable payslip statement is accessi
       return false;
     });
 
-    const expectedDays = getWorkingDaysInRange(selectedPeriodObj.startDate, selectedPeriodObj.endDate);
-    const expectedHours = expectedDays * 8; // standard 8h per day
-
     return cutoffStaff.map(emp => {
       // Find matching payroll
       const pr = payrolls.find(p => p.employeeId === emp.id && p.cutoffPeriodId === selectedPeriodObj.periodId);
@@ -2320,23 +3286,28 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const empNum = String(emp.employeeNumber);
       const empName = emp.fullName;
 
+      const empExpectedDates = getEmployeeExpectedWorkingDates(emp, selectedPeriodObj.startDate, selectedPeriodObj.endDate, noWorkDateSet, settings);
+      const expectedDays = empExpectedDates.length;
+      const expectedHours = expectedDays * 8;
+      const empDivisor = resolveEmployeeWorkingDivisor(emp);
+      const activePaymentBasis = resolvePaymentBasis(emp, selectedPeriodObj);
+
       const empLeaves = rangeLeaves.filter(r => r.employeeId === emp.id);
-      
+
       const paidLeaveDays = new Set<string>();
       const bdayLeaveDays = new Set<string>();
       const unpaidLeaveDays = new Set<string>();
 
       empLeaves.forEach(req => {
-        let current = new Date(req.startDate);
-        const end = new Date(req.endDate);
+        let current = new Date(req.startDate + "T12:00:00");
+        const end = new Date(req.endDate + "T12:00:00");
         while (current <= end) {
-          const day = current.getDay();
-          if (day !== 0 && day !== 6) { // Weekdays only
-            const y = current.getFullYear();
-            const m = String(current.getMonth() + 1).padStart(2, '0');
-            const d = String(current.getDate()).padStart(2, '0');
-            const dateStr = `${y}-${m}-${d}`;
-            
+          const y = current.getFullYear();
+          const m = String(current.getMonth() + 1).padStart(2, '0');
+          const d = String(current.getDate()).padStart(2, '0');
+          const dateStr = `${y}-${m}-${d}`;
+
+          if (isEmployeeScheduledWorkingDay(emp, dateStr, settings)) {
             if (dateStr >= selectedPeriodObj.startDate && dateStr <= selectedPeriodObj.endDate) {
               if (req.type === "Paid Leave") paidLeaveDays.add(dateStr);
               else if (req.type === "Birthday Leave") bdayLeaveDays.add(dateStr);
@@ -2348,7 +3319,6 @@ Official electronic payroll notification. Printable payslip statement is accessi
       });
 
       const approvedLeaveDates = new Set([...paidLeaveDays, ...bdayLeaveDays, ...unpaidLeaveDays]);
-      
 
       let rawEmpLogs = rangeAttendance.filter(a => {
         const aId = String(a.employeeId);
@@ -2357,7 +3327,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         if (isMatched && approvedLeaveDates.has(a.date)) {
           return false;
         }
-        
+
         if (isMatched && (a.status === "Paid Leave" || a.status === "Birthday Leave" || (typeof a.status === "string" && a.status.toLowerCase().includes("leave")))) {
           if (a.status === "Birthday Leave") {
             bdayLeaveDays.add(a.date);
@@ -2403,7 +3373,6 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const paidLeavesCount = paidLeaveDays.size;
       const bdayLeavesCount = bdayLeaveDays.size;
 
-
       // Total tracked logged hours (excluding "Absent" rows)
       const presentLogs = empLogs.filter(a => a.status !== "Absent");
       const totalHoursWorked = presentLogs.reduce((sum, a) => sum + (a.hoursWorked || 0), 0);
@@ -2413,7 +3382,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
       // Approved leaves compensating for absence
       const totalApprovedLeaves = paidLeavesCount + bdayLeavesCount;
       const leaveHoursCompensated = totalApprovedLeaves * 8;
-      
+
       const totalEffectiveDays = presentLogs.length + paidLeavesCount + bdayLeavesCount;
       const unloggedDays = Math.max(0, expectedDays - totalEffectiveDays - absentLogsCount);
       absentLogsCount += unloggedDays;
@@ -2427,7 +3396,10 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const hasLateness = totalLateMinutes > 0;
       const hasAbsences = absentLogsCount > 0;
 
-      const expectedBasicCutoff = isTraineeAudit ? 0 : emp.salary / 2;
+      const empDaily = emp.dailyRate || (emp.salary ? emp.salary / empDivisor : 0);
+      const expectedBasicCutoff = isTraineeAudit
+        ? 0
+        : (activePaymentBasis === "fixed_cutoff" ? (emp.salary / 2) : parseFloat((expectedDays * empDaily).toFixed(2)));
       const expectedAllowanceCutoff = isTraineeAudit ? ((emp.allowance || 5000) / 2) : (emp.allowance / 2);
       const standardBaseGross = expectedBasicCutoff + expectedAllowanceCutoff;
       const finalNet = pr?.finalSalary ?? 0;
@@ -2457,7 +3429,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         isAnomalous
       };
     });
-  }, [selectedPeriodObj, employees, attendance, requests, payrolls, noWorkDays, noWorkDateSet]);
+  }, [selectedPeriodObj, employees, attendance, requests, payrolls, noWorkDays, noWorkDateSet, settings]);
 
   // 13TH MONTH PAY & ANNUAL ABSENCE AUDIT RECKONING ENGINE (P.D. 851 COMPLIANT)
   const annual13thMonthData = useMemo(() => {
@@ -2485,15 +3457,14 @@ Official electronic payroll notification. Printable payslip statement is accessi
       // Collect all approved leave dates across the entire year
       const approvedLeaveDates = new Set<string>();
       empLeaves.forEach(req => {
-        let current = new Date(req.startDate);
-        const end = new Date(req.endDate);
+        let current = new Date(req.startDate + "T12:00:00");
+        const end = new Date(req.endDate + "T12:00:00");
         while (current <= end) {
-          const day = current.getDay();
-          if (day !== 0 && day !== 6) { // Monday to Friday
-            const y = current.getFullYear();
-            const m = String(current.getMonth() + 1).padStart(2, '0');
-            const d = String(current.getDate()).padStart(2, '0');
-            const dateStr = `${y}-${m}-${d}`;
+          const y = current.getFullYear();
+          const m = String(current.getMonth() + 1).padStart(2, '0');
+          const d = String(current.getDate()).padStart(2, '0');
+          const dateStr = `${y}-${m}-${d}`;
+          if (isEmployeeScheduledWorkingDay(emp, dateStr, settings)) {
             if (dateStr.startsWith(`${selected13thYear}-`)) {
               approvedLeaveDates.add(dateStr);
             }
@@ -2524,12 +3495,9 @@ Official electronic payroll notification. Printable payslip statement is accessi
 
         let workingDaysInMonth = 0;
         for (let day = 1; day <= daysInMonth; day++) {
-          const d = new Date(selected13thYear, monthIdx, day);
-          if (d.getDay() !== 0 && d.getDay() !== 6) {
-            const dStr = `${selected13thYear}-${monthStr}-${String(day).padStart(2, '0')}`;
-            if (!noWorkDateSet.has(dStr)) {
-              workingDaysInMonth++;
-            }
+          const dStr = `${selected13thYear}-${monthStr}-${String(day).padStart(2, '0')}`;
+          if (isEmployeeScheduledWorkingDay(emp, dStr, settings) && !noWorkDateSet.has(dStr)) {
+            workingDaysInMonth++;
           }
         }
 
@@ -2547,9 +3515,8 @@ Official electronic payroll notification. Printable payslip statement is accessi
 
         for (let day = 1; day <= daysInMonth; day++) {
           const d = new Date(selected13thYear, monthIdx, day);
-          if (d.getDay() === 0 || d.getDay() === 6) continue; // Skip weekends
-
           const dateStr = `${selected13thYear}-${monthStr}-${String(day).padStart(2, '0')}`;
+          if (!isEmployeeScheduledWorkingDay(emp, dateStr, settings)) continue; // Skip shift rest days
           
           // Future dates (not occurred yet)
           if (selected13thYear === today.getFullYear() && d > today) continue;
@@ -2613,12 +3580,13 @@ Official electronic payroll notification. Printable payslip statement is accessi
           isEmployeeInTraining(emp) ||
           (empRate.salary === 0 && (empRate.reason?.toLowerCase().includes("training") ?? false));
 
+        const empDivisor = resolveEmployeeWorkingDivisor(emp);
         const monthlyBasic = isTrainingMonth
           ? 0
-          : (empRate.isHistorical ? (empRate.salary ?? 0) : (empRate.salary || emp.salary || (emp.dailyRate * 22)));
+          : (empRate.isHistorical ? (empRate.salary ?? 0) : (empRate.salary || emp.salary || (emp.dailyRate * empDivisor)));
         const dailyRate = isTrainingMonth
           ? 0
-          : (empRate.isHistorical ? (empRate.dailyRate ?? 0) : (empRate.dailyRate || emp.dailyRate || (monthlyBasic / 22)));
+          : (empRate.isHistorical ? (empRate.dailyRate ?? 0) : (empRate.dailyRate || emp.dailyRate || (monthlyBasic / empDivisor)));
         const absentDeduction = absentDays * dailyRate;
         const unpaidNoWorkDeduction = unpaidNoWorkDays * dailyRate;
 
@@ -2663,12 +3631,13 @@ Official electronic payroll notification. Printable payslip statement is accessi
       const yearTransitions = (emp.salaryHistory || []).filter(r => r.effectiveDate.startsWith(`${selected13thYear}-`));
       const hasYearSalaryTransition = yearTransitions.length > 0;
       const latestYearRate = getEmployeeRateForDate(emp, `${selected13thYear}-12-31`);
+      const empYearDivisor = resolveEmployeeWorkingDivisor(emp);
       const monthlyBasic = isEmployeeInTraining(emp)
         ? 0
-        : (latestYearRate.isHistorical ? (latestYearRate.salary ?? 0) : (latestYearRate.salary || emp.salary || (emp.dailyRate * 22)));
+        : (latestYearRate.isHistorical ? (latestYearRate.salary ?? 0) : (latestYearRate.salary || emp.salary || (emp.dailyRate * empYearDivisor)));
       const dailyRate = isEmployeeInTraining(emp)
         ? 0
-        : (latestYearRate.isHistorical ? (latestYearRate.dailyRate ?? 0) : (latestYearRate.dailyRate || emp.dailyRate || (monthlyBasic / 22)));
+        : (latestYearRate.isHistorical ? (latestYearRate.dailyRate ?? 0) : (latestYearRate.dailyRate || emp.dailyRate || (monthlyBasic / empYearDivisor)));
       const thirteenthMonthPay = totalYearBasicEarned / 12;
 
       return {
@@ -2688,7 +3657,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         monthlyBreakdown
       };
     });
-  }, [employees, attendance, requests, selected13thYear, trackingStartDate, calculationScope, noWorkDays, noWorkDateSet]);
+  }, [employees, attendance, requests, selected13thYear, trackingStartDate, calculationScope, noWorkDays, noWorkDateSet, settings]);
 
   const filtered13thMonthData = useMemo(() => {
     let list = annual13thMonthData;
@@ -2834,7 +3803,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
   // Generate downloadable collated payroll ledger PDF for accounting import
   const handleExportPDF = () => {
     if (!selectedPeriodObj || currentPayrollList.length === 0) {
-      alert("No compiled payroll available to export.");
+      showToast("No compiled payroll available to export.", "error");
       return;
     }
 
@@ -2853,18 +3822,20 @@ Official electronic payroll notification. Printable payslip statement is accessi
     doc.setFontSize(9);
     doc.setFont("helvetica", "normal");
     doc.setTextColor(147, 197, 253); // blue-300
-    doc.text("OFFICIAL BI-MONTHLY PAYROLL LEDGER & LEDGER RECONCILIATION DATA", 15, 21);
+    doc.text("OFFICIAL BI-MONTHLY PAYROLL LEDGER & SHIFT-BASED RECONCILIATION DATA", 15, 21);
     
     // Sub-details
     doc.setFont("helvetica", "bold");
     doc.setTextColor(248, 250, 252);
     doc.setFontSize(9.5);
     const statutoryTags = [
+      selectedPeriodObj.shiftFilter === "morning" ? "Morning Shift (Mon-Fri)" : selectedPeriodObj.shiftFilter === "evening" ? "Evening Shift (Mon-Sat)" : "All Shifts",
+      formatPaymentBasisLabel(selectedPeriodObj.paymentBasis || settings?.defaultPaymentBasis),
       selectedPeriodObj.enableNightDiff ? "Night Diff 10% (Art. 86)" : null,
       selectedPeriodObj.enableOT125 ? "OT 125% (Art. 87)" : null
     ].filter(Boolean).join(" • ");
-    doc.text(`PAYROLL PERIOD CYCLE: ${selectedPeriodObj.startDate} to ${selectedPeriodObj.endDate}${statutoryTags ? ` [${statutoryTags}]` : ""}`, 15, 29);
-    doc.text(`SCHEDULED RELEASE DATE: ${selectedPeriodObj.releaseDate}`, 200, 29);
+    doc.text(`PAYROLL PERIOD CYCLE: ${selectedPeriodObj.startDate} to ${selectedPeriodObj.endDate} [${statutoryTags}]`, 15, 29);
+    doc.text(`RELEASE DATE: ${selectedPeriodObj.releaseDate}`, 225, 29);
     
     let y = 48;
     
@@ -2926,7 +3897,8 @@ Official electronic payroll notification. Printable payslip statement is accessi
       doc.setFont("helvetica", "normal");
       doc.setFontSize(6.5);
       doc.setTextColor(100, 116, 139);
-      doc.text(`${pr.employeeNumber}`, 18, y + 7.5);
+      const shiftSub = pr.shiftScheduleLabel ? ` • ${pr.shiftScheduleLabel}` : (pr.shiftGroup === "morning" ? " • Morning (Mon-Fri)" : " • Evening (Mon-Sat)");
+      doc.text(`${pr.employeeNumber}${shiftSub}`, 18, y + 7.5);
       
       doc.setFontSize(8);
       doc.setTextColor(15, 23, 42);
@@ -3026,29 +3998,38 @@ Official electronic payroll notification. Printable payslip statement is accessi
     
     // Find matching employee to fetch role/department
     const verifiedEmployee = employees.find(e => e.id === pay.employeeId);
+    const slipShiftLabel = pay.shiftScheduleLabel || (verifiedEmployee ? (() => {
+      const sInfo = getEmployeeShiftSummaryLabel(verifiedEmployee, settings, selectedPeriodObj?.startDate);
+      return `${sInfo.title} (${sInfo.timeRange})`;
+    })() : "Evening Shift (Mon–Sat)");
+    const slipBasisLabel = formatPaymentBasisLabel(pay.paymentBasis || selectedPeriodObj?.paymentBasis || verifiedEmployee?.paymentBasis);
 
     // Employee Info Box
     doc.setDrawColor(226, 232, 240);
     doc.setFillColor(248, 250, 252);
-    doc.rect(15, yOffset, 180, 26, "FD");
+    doc.rect(15, yOffset, 180, 32, "FD");
     
     doc.setTextColor(100, 116, 139);
-    doc.setFontSize(8.5);
+    doc.setFontSize(8);
     doc.setFont("helvetica", "bold");
     doc.text("EMPLOYEE NAME", 20, yOffset + 6);
     doc.text("EMPLOYEE NUMBER", 110, yOffset + 6);
-    doc.text("POSITION", 20, yOffset + 18);
-    doc.text("DEPARTMENT", 110, yOffset + 18);
+    doc.text("POSITION & DEPARTMENT", 20, yOffset + 17);
+    doc.text("SHIFT SCHEDULE & PAYMENT MODE", 110, yOffset + 17);
     
     doc.setTextColor(15, 23, 42);
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(10);
+    doc.setFontSize(9.5);
     doc.text(`${pay.fullName || "Employee"}`, 20, yOffset + 11);
     doc.text(`${pay.employeeNumber || "N/A"}`, 110, yOffset + 11);
-    doc.text(`${verifiedEmployee?.position || "Graphic Artist"}`, 20, yOffset + 23);
-    doc.text(`${verifiedEmployee?.department || "Creative Production"}`, 110, yOffset + 23);
+    doc.setFontSize(8.5);
+    doc.text(`${verifiedEmployee?.position || "Graphic Artist"} • ${verifiedEmployee?.department || "Creative"}`, 20, yOffset + 22);
+    doc.text(`${slipShiftLabel}`, 110, yOffset + 22);
+    doc.setFontSize(7.5);
+    doc.setTextColor(79, 70, 229);
+    doc.text(`Mode: ${slipBasisLabel}`, 110, yOffset + 28);
     
-    yOffset += 32;
+    yOffset += 38;
 
     // Attendance Summary Card
     doc.setDrawColor(226, 232, 240);
@@ -3125,7 +4106,14 @@ Official electronic payroll notification. Printable payslip statement is accessi
       yOffset += 8;
     };
     
-    printRow("Basic Salary Package", baseVal);
+    const slipBasis = pay.paymentBasis || selectedPeriodObj?.paymentBasis || "prorated_hours";
+    const basicPayLabel =
+      slipBasis === "daily_rate"
+        ? `Basic Salary Package (Daily Rate × ${pay.presentDays || 0}d)`
+        : slipBasis === "fixed_cutoff"
+        ? "Basic Salary Package (Fixed Semi-Monthly)"
+        : "Basic Salary Package (Prorated Hours)";
+    printRow(basicPayLabel, baseVal);
     if (allowanceVal > 0) printRow("Workspace Allowance / Benefits", allowanceVal, true);
     if (otVal > 0) printRow(`Overtime Shift Premium ${(selectedPeriodObj?.enableOT125 ?? false) ? "(125%)" : ""}`, otVal, true);
     if (nightDiffVal > 0) printRow(`Night Shift Differential (10% Art. 86) (${(pay.nightDiffHours || 0).toFixed(1)}h)`, nightDiffVal, true);
@@ -3237,7 +4225,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
     doc.save(`Payslip_${pay.fullName.replace(/\s+/g, "_")}_${pay.cutoffPeriodId}.pdf`);
   };  const handleExportBossSummary = () => {
     if (!selectedPeriodObj || currentPayrollList.length === 0) {
-      alert("No compiled payroll available to export.");
+      showToast("No compiled payroll available to export.", "error");
       return;
     }
 
@@ -3267,7 +4255,9 @@ Official electronic payroll notification. Printable payslip statement is accessi
     doc.setFontSize(8);
     doc.setTextColor(226, 232, 240);
     const safePeriodName = selectedPeriodObj?.name || "PAYROLL PERIOD";
-    doc.text(`PAY PERIOD: ${safePeriodName.toUpperCase()} (${selectedPeriodObj?.startDate || ""} to ${selectedPeriodObj?.endDate || ""})`, margin, 31);
+    const summaryShiftTag = selectedPeriodObj?.shiftFilter === "morning" ? "MORNING SHIFT" : selectedPeriodObj?.shiftFilter === "evening" ? "EVENING SHIFT" : "ALL SHIFTS";
+    const summaryModeTag = formatPaymentBasisLabel(selectedPeriodObj?.paymentBasis || settings?.defaultPaymentBasis).toUpperCase();
+    doc.text(`PAY PERIOD: ${safePeriodName.toUpperCase()} (${selectedPeriodObj?.startDate || ""} to ${selectedPeriodObj?.endDate || ""}) • ${summaryShiftTag} • ${summaryModeTag}`, margin, 31);
 
     y = 48;
 
@@ -3412,11 +4402,12 @@ Official electronic payroll notification. Printable payslip statement is accessi
       doc.setTextColor(15, 23, 42);
       
       // Handle potential long names elegantly
+      const shiftTag = p.shiftGroup === "morning" ? "[AM]" : "[PM]";
       let empName = p.fullName;
-      if (empName.length > 22) {
-        empName = empName.substring(0, 20) + "...";
+      if (empName.length > 18) {
+        empName = empName.substring(0, 16) + "...";
       }
-      doc.text(empName, margin + 2, y + 4.5);
+      doc.text(`${empName} ${shiftTag}`, margin + 2, y + 4.5);
       doc.setFont("helvetica", "normal");
       doc.setFontSize(7.5);
       doc.setTextColor(15, 23, 42);
@@ -3537,6 +4528,16 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 Create Custom Cutoff
               </button>
 
+              <button
+                type="button"
+                onClick={handleOpenTraineeAdvanceSheet}
+                className="px-3.5 py-2 text-xs bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer flex-1 sm:flex-none"
+                title="Generate & export Advance Trainee Payroll Sheet (Google Sheets / CSV / PDF) for the Boss"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                <span>Trainee Advance Sheet (Boss)</span>
+              </button>
+
               {settings.autoRecalculatePayroll === false && (
                 <button
                   onClick={handleGeneratePayroll}
@@ -3613,65 +4614,152 @@ Official electronic payroll notification. Printable payslip statement is accessi
         </div>
 
         {selectedPeriodObj && (
-          <div className="text-left sm:text-right font-mono text-[10px] text-zinc-500 space-y-0.5">
+          <div className="text-left sm:text-right font-mono text-[10px] text-zinc-500 space-y-1">
+            <div className="flex flex-wrap sm:justify-end gap-1">
+              {selectedPeriodObj.shiftFilter && selectedPeriodObj.shiftFilter !== "all" && (
+                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-bold border ${
+                  selectedPeriodObj.shiftFilter === "morning"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                    : "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/40"
+                }`}>
+                  {selectedPeriodObj.shiftFilter === "morning" ? "☀️ MORNING SHIFT (MON–FRI)" : "🌙 EVENING SHIFT (MON–SAT)"}
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/30 font-bold">
+                {formatPaymentBasisLabel(selectedPeriodObj.paymentBasis || settings?.defaultPaymentBasis)}
+              </span>
+              {(selectedPeriodObj.cutoffScope === "trainees_only" || selectedPeriodObj.isAdvancePayroll) && (
+                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40 font-bold">
+                  <GraduationCap className="w-3 h-3" />
+                  {selectedPeriodObj.cutoffScope === "trainees_only" ? "TRAINEES ADVANCE CUTOFF" : "ADVANCE / CUSTOM SCOPE"}
+                  {selectedPeriodObj.traineeAllowanceMode === "full_monthly"
+                    ? " · FULL ₱5,000 PAYOUT"
+                    : selectedPeriodObj.traineeAllowanceMode === "advanced"
+                    ? " · HE ADVANCED MODE"
+                    : ""}
+                </div>
+              )}
+            </div>
             <p>RANGE: <strong className="text-zinc-700 dark:text-zinc-250 font-bold">{selectedPeriodObj.startDate} to {selectedPeriodObj.endDate}</strong></p>
             <p>RELEASE DATE: <span className="font-bold text-zinc-750 dark:text-zinc-300">{selectedPeriodObj.releaseDate}</span></p>
           </div>
         )}
       </div>
 
-      {/* PHILIPPINE STATUTORY LABOR RULES TOOLBAR (NIGHT DIFFERENTIAL & 125% OVERTIME) */}
+      {/* PHILIPPINE STATUTORY LABOR RULES & SHIFT PAYMENT MODE TOOLBAR */}
       {selectedPeriodObj && (
-        <div className="bg-gradient-to-r from-indigo-50/70 via-purple-50/40 to-blue-50/60 dark:from-indigo-950/30 dark:via-purple-950/20 dark:to-blue-950/30 border border-indigo-200/80 dark:border-indigo-800/60 rounded-2xl p-4 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-          <div className="flex items-start sm:items-center gap-3">
-            <div className="p-2.5 bg-indigo-600/10 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 rounded-xl shrink-0">
-              <Moon className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h4 className="text-xs font-black uppercase tracking-wider text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                  Philippine Labor Law Statutory Premiums
-                </h4>
-                <span className="text-[10px] font-mono font-bold bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300 px-2 py-0.5 rounded-full border border-indigo-200 dark:border-indigo-800">
-                  Cutoff: {selectedPeriodObj.name}
-                </span>
+        <div className="bg-gradient-to-r from-indigo-50/70 via-purple-50/40 to-blue-50/60 dark:from-indigo-950/30 dark:via-purple-950/20 dark:to-blue-950/30 border border-indigo-200/80 dark:border-indigo-800/60 rounded-2xl p-4 shadow-xs space-y-3">
+          <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="p-2.5 bg-indigo-600/10 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 rounded-xl shrink-0">
+                <Moon className="w-5 h-5" />
               </div>
-              <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
-                Toggle Philippine Labor Code statutory rates for this specific cutoff. Older or historical cutoffs remain completely untouched.
-              </p>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h4 className="text-xs font-black uppercase tracking-wider text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+                    Philippine Labor Law & Shift Payment Engine
+                  </h4>
+                  <span className="text-[10px] font-mono font-bold bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300 px-2 py-0.5 rounded-full border border-indigo-200 dark:border-indigo-800">
+                    Cutoff: {selectedPeriodObj.name}
+                  </span>
+                </div>
+                <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+                  Configure Night Diff, 125% OT, Shift Scope (Morning Mon–Fri vs Evening Mon–Sat), and Basic Payment Formula for this cutoff.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
+              {/* Night Shift Differential Toggle */}
+              <button
+                type="button"
+                onClick={toggleCutoffNightDiff}
+                className={`flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 border shadow-xs ${
+                  selectedPeriodObj.enableNightDiff
+                    ? "bg-indigo-600 text-white border-indigo-600 shadow-indigo-600/20"
+                    : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                }`}
+                title="Click to toggle Article 86: 10% premium for work between 10:00 PM and 6:00 AM"
+              >
+                <Moon className={`w-3.5 h-3.5 ${selectedPeriodObj.enableNightDiff ? "text-amber-300" : "text-zinc-400"}`} />
+                <span>Night Diff (10%): <strong className="font-mono">{selectedPeriodObj.enableNightDiff ? "ACTIVE" : "OFF"}</strong></span>
+              </button>
+
+              {/* 125% Overtime Toggle */}
+              <button
+                type="button"
+                onClick={toggleCutoffOT125}
+                className={`flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 border shadow-xs ${
+                  (selectedPeriodObj.enableOT125 ?? false)
+                    ? "bg-purple-600 text-white border-purple-600 shadow-purple-600/20"
+                    : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                }`}
+                title="Click to toggle Article 87: 125% regular overtime rate (1.25x hourly rate) for work beyond 8 hours"
+              >
+                <Clock className={`w-3.5 h-3.5 ${(selectedPeriodObj.enableOT125 ?? false) ? "text-white" : "text-zinc-400"}`} />
+                <span>Overtime (125%): <strong className="font-mono">{(selectedPeriodObj.enableOT125 ?? false) ? "ACTIVE" : "OFF"}</strong></span>
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
-            {/* Night Shift Differential Toggle */}
-            <button
-              type="button"
-              onClick={toggleCutoffNightDiff}
-              className={`flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 border shadow-xs ${
-                selectedPeriodObj.enableNightDiff
-                  ? "bg-indigo-600 text-white border-indigo-600 shadow-indigo-600/20"
-                  : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              }`}
-              title="Click to toggle Article 86: 10% premium for work between 10:00 PM and 6:00 AM"
-            >
-              <Moon className={`w-3.5 h-3.5 ${selectedPeriodObj.enableNightDiff ? "text-amber-300" : "text-zinc-400"}`} />
-              <span>Night Diff (10%): <strong className="font-mono">{selectedPeriodObj.enableNightDiff ? "ACTIVE" : "OFF"}</strong></span>
-            </button>
+          <div className="pt-2.5 border-t border-indigo-200/60 dark:border-indigo-800/50 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-bold font-mono uppercase text-zinc-500 dark:text-zinc-400 mr-1">
+                Payment Mode:
+              </span>
+              {([
+                { id: "prorated_hours", label: "Prorated Hours" },
+                { id: "daily_rate", label: "Daily Rate (Days)" },
+                { id: "fixed_cutoff", label: "Fixed Semi-Monthly (−Abs/Late)" }
+              ] as { id: PaymentBasis; label: string }[]).map((mode) => {
+                const activeMode = (selectedPeriodObj.paymentBasis || settings?.defaultPaymentBasis || "prorated_hours") === mode.id;
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => toggleCutoffPaymentBasis(mode.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      activeMode
+                        ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                        : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                );
+              })}
+            </div>
 
-            {/* 125% Overtime Toggle */}
-            <button
-              type="button"
-              onClick={toggleCutoffOT125}
-              className={`flex-1 sm:flex-none px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 border shadow-xs ${
-                (selectedPeriodObj.enableOT125 ?? false)
-                  ? "bg-purple-600 text-white border-purple-600 shadow-purple-600/20"
-                  : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              }`}
-              title="Click to toggle Article 87: 125% regular overtime rate (1.25x hourly rate) for work beyond 8 hours"
-            >
-              <Clock className={`w-3.5 h-3.5 ${(selectedPeriodObj.enableOT125 ?? false) ? "text-white" : "text-zinc-400"}`} />
-              <span>Overtime (125%): <strong className="font-mono">{(selectedPeriodObj.enableOT125 ?? false) ? "ACTIVE" : "OFF"}</strong></span>
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-bold font-mono uppercase text-zinc-500 dark:text-zinc-400 mr-1">
+                Shift Scope:
+              </span>
+              {([
+                { id: "all", label: "All Shifts" },
+                { id: "morning", label: "☀️ Morning (Mon–Fri)" },
+                { id: "evening", label: "🌙 Evening (Mon–Sat)" }
+              ] as { id: "all" | "morning" | "evening"; label: string }[]).map((sf) => {
+                const activeShift = (selectedPeriodObj.shiftFilter || "all") === sf.id;
+                return (
+                  <button
+                    key={sf.id}
+                    type="button"
+                    onClick={() => toggleCutoffShiftFilter(sf.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      activeShift
+                        ? sf.id === "morning"
+                          ? "bg-amber-500 text-slate-950 border-amber-500 shadow-xs"
+                          : sf.id === "evening"
+                          ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                          : "bg-zinc-800 text-white border-zinc-800 dark:bg-zinc-200 dark:text-zinc-900 shadow-xs"
+                        : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    }`}
+                  >
+                    {sf.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}
@@ -3734,6 +4822,50 @@ Official electronic payroll notification. Printable payslip statement is accessi
             </button>
           </div>
         </div>
+
+        {currentPayrollList.some((p) => p.isTrainingPayroll) && selectedPeriodObj && (
+          <div className="pt-2.5 border-t border-zinc-200/70 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+              <GraduationCap className="w-4 h-4 shrink-0" />
+              <span>Trainee Cutoff Payout Quick Switch (Applies to Trainees in this Cutoff):</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleBulkSetTraineePayoutMode("full")}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                  selectedPeriodObj.traineeAllowanceMode === "full_monthly"
+                    ? "bg-amber-500 text-slate-950 border-amber-500 shadow-xs"
+                    : "bg-zinc-100 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                }`}
+              >
+                Full (₱5,000)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBulkSetTraineePayoutMode("half")}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                  !selectedPeriodObj.traineeAllowanceMode || selectedPeriodObj.traineeAllowanceMode === "cutoff_half"
+                    ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                    : "bg-zinc-100 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                }`}
+              >
+                Half (₱2,500)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBulkSetTraineePayoutMode("advanced")}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                  selectedPeriodObj.traineeAllowanceMode === "advanced"
+                    ? "bg-purple-600 text-white border-purple-600 shadow-xs"
+                    : "bg-zinc-100 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-purple-50 dark:hover:bg-purple-950/30"
+                }`}
+              >
+                He Advanced (₱0 Due)
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* CUMULATIVE FINANCIAL OVERVIEW FOR ADMIN ON SELECTED PAYROLL CUTOFF */}
@@ -3824,7 +4956,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
           {isAuditPanelOpen && (
             <div className="p-6 space-y-4">
               <p className="text-xs text-zinc-500 leading-relaxed font-sans">
-                The audit system automatically verifies active staff attendance records for this bi-monthly cycle (<strong className="text-zinc-700 dark:text-zinc-300">{selectedPeriodObj.startDate} to {selectedPeriodObj.endDate}</strong>) against calculated net wages. Standard expected hours for this period are <span className="font-mono bg-zinc-100 dark:bg-zinc-900 px-1 py-0.5 rounded text-zinc-650 dark:text-zinc-350 font-bold">{auditSummaryList[0]?.expectedDays ?? 10} working days</span> (<span className="font-mono bg-zinc-100 dark:bg-zinc-900 px-1 py-0.5 rounded text-zinc-655 dark:text-zinc-350 font-bold">{(auditSummaryList[0]?.expectedHours ?? 80)} hours</span>).
+                The audit system automatically verifies active staff attendance records for this bi-monthly cycle (<strong className="text-zinc-700 dark:text-zinc-300">{selectedPeriodObj.startDate} to {selectedPeriodObj.endDate}</strong>) against calculated net wages. Expected days &amp; hours follow each employee&apos;s assigned shift schedule (<span className="font-mono bg-amber-500/10 text-amber-700 dark:text-amber-300 px-1 py-0.5 rounded font-bold">Morning Mon–Fri</span> vs <span className="font-mono bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 px-1 py-0.5 rounded font-bold">Evening Mon–Sat</span>).
               </p>
 
               {auditSummaryList.filter(item => item.isAnomalous).length === 0 ? (
@@ -4017,15 +5149,80 @@ Official electronic payroll notification. Printable payslip statement is accessi
           }}
           className="px-6 py-4 bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-150 dark:border-zinc-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 cursor-pointer select-none"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs font-bold font-mono text-zinc-650 uppercase tracking-wider">
-              Cutoff matching records ({currentPayrollList.length})
+              Cutoff matching records ({displayedPayrollList.length}{payrollTableFilter !== "all" ? ` of ${currentPayrollList.length}` : ""})
             </span>
-            <span className="text-[10px] font-bold font-mono text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 ml-2">
+            <div className="flex flex-wrap items-center gap-1 bg-zinc-200/70 dark:bg-zinc-800 p-0.5 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setPayrollTableFilter("all")}
+                className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer transition-colors ${
+                  payrollTableFilter === "all"
+                    ? "bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white shadow-2xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                All Staff
+              </button>
+              <button
+                type="button"
+                onClick={() => setPayrollTableFilter("morning")}
+                className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer transition-colors ${
+                  payrollTableFilter === "morning"
+                    ? "bg-amber-500 text-slate-950 shadow-2xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                ☀️ Morning Shift
+              </button>
+              <button
+                type="button"
+                onClick={() => setPayrollTableFilter("evening")}
+                className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer transition-colors ${
+                  payrollTableFilter === "evening"
+                    ? "bg-indigo-600 text-white shadow-2xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                🌙 Evening Shift
+              </button>
+              <button
+                type="button"
+                onClick={() => setPayrollTableFilter("trainees")}
+                className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer transition-colors ${
+                  payrollTableFilter === "trainees"
+                    ? "bg-amber-500 text-slate-950 shadow-2xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                Trainees Only
+              </button>
+              <button
+                type="button"
+                onClick={() => setPayrollTableFilter("finishing_this_week")}
+                className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer transition-colors ${
+                  payrollTableFilter === "finishing_this_week"
+                    ? "bg-emerald-600 text-white shadow-2xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                Done Training This Week
+              </button>
+            </div>
+            <span className="text-[10px] font-bold font-mono text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 ml-1">
               {isTableOpen ? "▼ COLLAPSE" : "▲ EXPAND"}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleOpenTraineeAdvanceSheet}
+              className="text-xs font-extrabold text-slate-950 bg-amber-400 hover:bg-amber-300 px-3 py-1 rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+              title="Open Trainee Advance Sheet to copy to Google Sheets, download CSV, or export PDF for Boss"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" /> Trainee Advance Sheet (Boss)
+            </button>
             {currentPayrollList.length > 0 && (
               <>
                 <button
@@ -4089,12 +5286,22 @@ Official electronic payroll notification. Printable payslip statement is accessi
 
         {isTableOpen && (
         <div className="overflow-x-auto">
-          {currentPayrollList.length === 0 ? (
+          {displayedPayrollList.length === 0 ? (
             <div className="p-12 text-center text-zinc-400">
               <Calculator className="w-10 h-10 mx-auto mb-2 text-zinc-250" />
-              <p className="text-sm font-semibold">No records found for this payroll cutoff.</p>
+              <p className="text-sm font-semibold">
+                {payrollTableFilter === "morning" || payrollTableFilter === "evening"
+                  ? `No ${payrollTableFilter === "morning" ? "Morning Shift" : "Evening Shift"} staff matched in this cutoff.`
+                  : payrollTableFilter !== "all"
+                  ? "No trainees matched the selected filter in this cutoff."
+                  : "No records found for this payroll cutoff."}
+              </p>
               <p className="text-xs mt-0.5">
-                {settings.autoRecalculatePayroll === false 
+                {payrollTableFilter === "morning" || payrollTableFilter === "evening"
+                  ? 'Try switching back to "All Staff" or assign employees to Morning/Evening shift under Employees.'
+                  : payrollTableFilter !== "all"
+                  ? 'Try switching back to "All Staff" or open the Trainee Advance Sheet (Boss) tool.'
+                  : settings.autoRecalculatePayroll === false 
                   ? 'Click "Compile Payroll Cutoff" on the top right to generate payroll calculations.'
                   : 'Check if there are any active employees or attendance records for this period.'}
               </p>
@@ -4106,7 +5313,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
                   <th className="py-3 px-4">EMPLOYEE</th>
                   <th className="py-3 px-4 text-right">BASIC SALARY</th>
                   <th className="py-3 px-4 text-right">OT & RD PAY</th>
-                  {selectedPeriodObj?.enableNightDiff && (
+                  {(selectedPeriodObj?.enableNightDiff || displayedPayrollList.some((p) => (p.nightDiffPay || 0) > 0 || (p.nightDiffHours || 0) > 0)) && (
                     <th className="py-3 px-4 text-right text-indigo-600 dark:text-indigo-400">NIGHT DIFF (10%)</th>
                   )}
                   <th className="py-3 px-4 text-right">ALLOWANCE</th>
@@ -4124,21 +5331,75 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800 font-medium">
-                {currentPayrollList.map((pr) => {
+                {displayedPayrollList.map((pr) => {
                   const emp = employees.find(e => e.id === pr.employeeId || e.employeeNumber === pr.employeeNumber || (pr.fullName && e.fullName?.toLowerCase() === pr.fullName.toLowerCase()));
                   const isTraineeRow = Boolean(pr.isTrainingPayroll) || isEmployeeInTraining(emp);
                   const traineeProg = emp && isEmployeeInTraining(emp) ? getTrainingProgress(emp, getBusinessDate()) : null;
+                  const rowEmpKey = String(emp?.id || emp?.employeeNumber || pr.employeeId || pr.employeeNumber);
+                  const rowMonthlyAllow = emp?.allowance && emp.allowance > 0 ? emp.allowance : 5000;
+                  const activeOption: TraineePayoutOption =
+                    pr.traineePayoutOption ||
+                    (emp ? resolveTraineeCutoffOptionAndPay(emp, selectedPeriodObj, rowMonthlyAllow).option : "half");
+                  const isEditingThisAdv = editingTraineeAdvEmpKey === rowEmpKey;
                   return (
                   <tr key={pr.payrollId} className="hover:bg-zinc-50/50 dark:hover:bg-zinc-900/20 transition-colors">
                     <td className="py-3 px-4 font-bold text-zinc-850 dark:text-zinc-50">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span>{pr.fullName}</span>
+                        {(() => {
+                          const rowShiftGroup = pr.shiftGroup || (emp ? getEmployeeShiftGroup(emp, settings) : "evening");
+                          const rowBasis = pr.paymentBasis || selectedPeriodObj?.paymentBasis || emp?.paymentBasis || settings?.defaultPaymentBasis || "prorated_hours";
+                          return (
+                            <>
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded font-bold font-mono border ${
+                                  rowShiftGroup === "morning"
+                                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                                    : "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+                                }`}
+                                title={pr.shiftScheduleLabel || (rowShiftGroup === "morning" ? "Morning Shift (Mon–Fri)" : "Evening Shift (Mon–Sat)")}
+                              >
+                                {rowShiftGroup === "morning" ? "☀️ Morning · Mon–Fri" : "🌙 Evening · Mon–Sat"}
+                              </span>
+                              {!isTraineeRow && (
+                                <span
+                                  className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border border-zinc-200 dark:border-zinc-800 font-mono"
+                                  title={`Payment Mode: ${formatPaymentBasisLabel(rowBasis)}`}
+                                >
+                                  {rowBasis === "daily_rate" ? "Daily Rate" : rowBasis === "fixed_cutoff" ? "Fixed Cutoff" : "Prorated Hrs"}
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
                         {isTraineeRow && (
                           <span
                             className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-bold uppercase tracking-wider font-mono"
                             title="Trainee: Fixed ₱5,000/month Allowance Only · No OT"
                           >
                             Trainee {traineeProg ? `(${traineeProg.totalWeeks} Wks)` : ""} · No OT
+                          </span>
+                        )}
+                        {isTraineeRow && (
+                          <span
+                            className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider font-mono border ${
+                              activeOption === "full"
+                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                                : activeOption === "advanced"
+                                ? "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/40"
+                                : "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40"
+                            }`}
+                          >
+                            {activeOption === "full"
+                              ? "FULL (₱5K)"
+                              : activeOption === "advanced"
+                              ? `HE ADVANCED${pr.traineeAlreadyAdvanced ? ` ₱${pr.traineeAlreadyAdvanced.toLocaleString()}` : ""}`
+                              : "HALF (₱2.5K)"}
+                          </span>
+                        )}
+                        {isTraineeRow && traineeProg && (traineeProg.isFinishingThisWeek || traineeProg.isCompleted) && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 font-bold font-mono">
+                            ✓ {traineeProg.isCompleted ? "Training Done" : "Done This Week"} ({traineeProg.endDate})
                           </span>
                         )}
                         {emp?.status === "Resigned" && (
@@ -4170,16 +5431,163 @@ Official electronic payroll notification. Printable payslip statement is accessi
                         </>
                       )}
                     </td>
-                    {selectedPeriodObj?.enableNightDiff && (
+                    {(selectedPeriodObj?.enableNightDiff || displayedPayrollList.some((p) => (p.nightDiffPay || 0) > 0 || (p.nightDiffHours || 0) > 0)) && (
                       <td className="py-3 px-4 text-right font-mono text-indigo-600 dark:text-indigo-400">
                         <div>+{currency}{(pr.nightDiffPay || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
-                        <span className="text-[10px] text-zinc-400 font-normal">
+                        <span className="text-[10px] text-zinc-400 font-normal block">
                           {pr.nightDiffHours || 0}h @ 10%
                         </span>
+                        {(pr.shiftGroup === "morning" || (emp && getEmployeeShiftGroup(emp, settings) === "morning")) && (pr.nightDiffHours || 0) > 0 && (
+                          <span className="text-[9px] text-indigo-500 dark:text-indigo-300 font-sans font-bold block">
+                            Sent to Night Shift
+                          </span>
+                        )}
                       </td>
                     )}
                     <td className="py-3 px-4 text-right font-mono text-blue-600" title="Allowance">
-                      +{currency}{(pr.allowance || 0).toLocaleString()}
+                      <div>+{currency}{(pr.allowance || 0).toLocaleString()}</div>
+                      {isTraineeRow && emp && pr.status === "Draft" && (
+                        <div className="mt-1 space-y-1">
+                          <div className="inline-flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-900 p-0.5 rounded-lg border border-zinc-200 dark:border-zinc-800">
+                            <button
+                              type="button"
+                              disabled={savingTraineePayoutKey === rowEmpKey}
+                              onClick={() => {
+                                setEditingTraineeAdvEmpKey(null);
+                                handleUpdateTraineeRowPayout(emp, "full");
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer transition-colors ${
+                                activeOption === "full"
+                                  ? "bg-amber-500 text-slate-950"
+                                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                              }`}
+                            >
+                              Full
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingTraineePayoutKey === rowEmpKey}
+                              onClick={() => {
+                                setEditingTraineeAdvEmpKey(null);
+                                handleUpdateTraineeRowPayout(emp, "half");
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer transition-colors ${
+                                activeOption === "half"
+                                  ? "bg-blue-600 text-white"
+                                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                              }`}
+                            >
+                              Half
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingTraineePayoutKey === rowEmpKey}
+                              onClick={() => {
+                                const defTaken = pr.traineeAlreadyAdvanced ?? emp.traineeAdvancedAmount ?? rowMonthlyAllow;
+                                setEditingTraineeAdvTaken(defTaken);
+                                setEditingTraineeAdvPay(
+                                  activeOption === "advanced"
+                                    ? pr.allowance || 0
+                                    : Math.max(0, rowMonthlyAllow - defTaken)
+                                );
+                                setEditingTraineeAdvNote(pr.traineeAdvanceNote || emp.traineeAdvanceNote || "");
+                                setEditingTraineeAdvEmpKey(isEditingThisAdv ? null : rowEmpKey);
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer transition-colors ${
+                                activeOption === "advanced" || isEditingThisAdv
+                                  ? "bg-purple-600 text-white"
+                                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                              }`}
+                            >
+                              He Advanced
+                            </button>
+                          </div>
+
+                          {isEditingThisAdv && (
+                            <div className="p-2 rounded-lg bg-purple-50 dark:bg-purple-950/40 border border-purple-300 dark:border-purple-800 text-left space-y-1.5 min-w-[205px] ml-auto">
+                              <div className="flex flex-wrap gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingTraineeAdvTaken(rowMonthlyAllow);
+                                    setEditingTraineeAdvPay(0);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-purple-600/15 text-purple-800 dark:text-purple-200 text-[9px] font-bold cursor-pointer hover:bg-purple-600/25"
+                                >
+                                  Adv ₱5k → ₱0
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingTraineeAdvTaken(rowMonthlyAllow / 2);
+                                    setEditingTraineeAdvPay(rowMonthlyAllow / 2);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-purple-600/15 text-purple-800 dark:text-purple-200 text-[9px] font-bold cursor-pointer hover:bg-purple-600/25"
+                                >
+                                  Adv ₱2.5k → ₱2.5k
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-2 gap-1">
+                                <div>
+                                  <span className="text-[8px] text-zinc-500 block">Already Adv ₱</span>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    value={editingTraineeAdvTaken}
+                                    onChange={(e) => {
+                                      const taken = Math.max(0, parseFloat(e.target.value) || 0);
+                                      setEditingTraineeAdvTaken(taken);
+                                      setEditingTraineeAdvPay(Math.max(0, rowMonthlyAllow - taken));
+                                    }}
+                                    className="w-full px-1.5 py-0.5 text-[10px] rounded bg-white dark:bg-zinc-900 border border-purple-300 dark:border-purple-700 text-zinc-900 dark:text-white font-bold"
+                                  />
+                                </div>
+                                <div>
+                                  <span className="text-[8px] text-zinc-500 block">Pay Cutoff ₱</span>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    value={editingTraineeAdvPay}
+                                    onChange={(e) => setEditingTraineeAdvPay(Math.max(0, parseFloat(e.target.value) || 0))}
+                                    className="w-full px-1.5 py-0.5 text-[10px] rounded bg-white dark:bg-zinc-900 border border-purple-300 dark:border-purple-700 text-emerald-700 dark:text-emerald-300 font-bold"
+                                  />
+                                </div>
+                              </div>
+                              <input
+                                type="text"
+                                placeholder="Note (e.g. Advanced Nov 10)"
+                                value={editingTraineeAdvNote}
+                                onChange={(e) => setEditingTraineeAdvNote(e.target.value)}
+                                className="w-full px-1.5 py-0.5 text-[10px] rounded bg-white dark:bg-zinc-900 border border-purple-200 dark:border-purple-800 text-zinc-800 dark:text-zinc-200 font-sans"
+                              />
+                              <div className="flex justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingTraineeAdvEmpKey(null)}
+                                  className="px-2 py-0.5 text-[9px] font-bold text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateTraineeRowPayout(
+                                      emp,
+                                      "advanced",
+                                      editingTraineeAdvPay,
+                                      editingTraineeAdvTaken,
+                                      editingTraineeAdvNote
+                                    )
+                                  }
+                                  className="px-2 py-0.5 text-[9px] font-bold bg-purple-600 hover:bg-purple-700 text-white rounded cursor-pointer"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono text-purple-600" title="Leaves">
                       +{currency}{((pr.paidLeavePay || 0) + (pr.birthdayLeavePay || 0)).toLocaleString()}
@@ -4692,11 +6100,11 @@ Official electronic payroll notification. Printable payslip statement is accessi
       {/* CREATE PERIOD MODAL DIALOG */}
       {isPeriodModalOpen && (
         <div className="fixed inset-0 bg-black/50 overflow-y-auto flex justify-center p-4 z-55 backdrop-blur-xs">
-          <div className="my-auto bg-white dark:bg-zinc-950 border border-zinc-250 dark:border-zinc-800 w-full max-w-md rounded-2xl overflow-hidden shadow-2xl relative animate-in fade-in zoom-in-95 duration-200">
+          <div className="my-auto bg-white dark:bg-zinc-950 border border-zinc-250 dark:border-zinc-800 w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl relative animate-in fade-in zoom-in-95 duration-200">
             <div className="px-6 py-4 bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-150 dark:border-zinc-800 flex items-center justify-between">
               <div>
                 <h3 className="font-bold text-sm text-zinc-800 dark:text-zinc-50 uppercase tracking-wide">Schedule Cutoff Cycle</h3>
-                <p className="text-[10px] text-zinc-400 mt-1 font-mono">Setup new active calculation boundary dates</p>
+                <p className="text-[10px] text-zinc-400 mt-1 font-mono">Setup regular cutoff OR Advance Trainee-Only Payroll Sheet</p>
               </div>
               <button onClick={() => setIsPeriodModalOpen(false)} className="text-zinc-400 hover:text-zinc-650 cursor-pointer">
                 <X className="w-5 h-5" />
@@ -4704,12 +6112,32 @@ Official electronic payroll notification. Printable payslip statement is accessi
             </div>
 
             <form onSubmit={handleCreatePeriod} className="p-6 space-y-4">
+              {/* Quick 1-Click Trainee Advance Cutoff Preset */}
+              <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/20 border border-amber-300/80 dark:border-amber-800/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+                <div>
+                  <p className="text-[11px] font-extrabold text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
+                    <GraduationCap className="w-3.5 h-3.5" />
+                    Need an Advance Cutoff for Trainees Done This Week?
+                  </p>
+                  <p className="text-[10px] text-amber-800/80 dark:text-amber-300/80">
+                    Auto-fills dates & isolates trainees completing training for your Boss Sheet.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={applyTraineeAdvanceCutoffPreset}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold cursor-pointer shrink-0 transition-colors shadow-xs"
+                >
+                  ⚡ Trainee Advance Preset
+                </button>
+              </div>
+
               <div className="space-y-1">
                 <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">CUTOFF LABEL NAME</label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. Cutoff June 1-12"
+                  placeholder="e.g. Cutoff Nov 1-15 or Advance Trainee Payroll (Nov 20)"
                   value={periodName}
                   onChange={(e) => setPeriodName(e.target.value)}
                   className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg focus:outline-none dark:text-zinc-50 font-semibold"
@@ -4747,6 +6175,343 @@ Official electronic payroll notification. Printable payslip statement is accessi
                   onChange={(e) => setPeriodRelease(e.target.value)}
                   className="w-full text-xs px-3 py-2 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-808 rounded-lg focus:outline-none dark:text-zinc-50"
                 />
+              </div>
+
+              {/* Shift & Payment Calculation Rules */}
+              <div className="p-3 bg-zinc-50 dark:bg-zinc-900/60 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                <div>
+                  <span className="text-[10px] font-bold text-zinc-500 font-mono uppercase block mb-1.5">Shift Schedule Scope</span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: "all", label: "All Shifts" },
+                      { id: "morning", label: "☀️ Morning (Mon–Fri)" },
+                      { id: "evening", label: "🌙 Evening (Mon–Sat)" }
+                    ] as { id: "all" | "morning" | "evening"; label: string }[]).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setPeriodShiftFilter(opt.id);
+                          if (opt.id === "morning") setNewPeriodEnableNightDiff(false);
+                          else if (opt.id === "evening") setNewPeriodEnableNightDiff(true);
+                        }}
+                        className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer transition-all ${
+                          periodShiftFilter === opt.id
+                            ? opt.id === "morning"
+                              ? "bg-amber-500 text-slate-950 border-amber-500"
+                              : opt.id === "evening"
+                              ? "bg-indigo-600 text-white border-indigo-600"
+                              : "bg-blue-600 text-white border-blue-600"
+                            : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800">
+                  <span className="text-[10px] font-bold text-zinc-500 font-mono uppercase block mb-1.5">New Payment Calculation Mode</span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: "prorated_hours", label: "Prorated Hours", sub: "Hrs × Rate" },
+                      { id: "daily_rate", label: "Daily Rate", sub: "Days × Daily" },
+                      { id: "fixed_cutoff", label: "Fixed Cutoff", sub: "Sal/2 − Abs/Late" }
+                    ] as { id: PaymentBasis; label: string; sub: string }[]).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setPeriodPaymentBasis(m.id)}
+                        className={`p-1.5 rounded-lg border text-left cursor-pointer transition-all ${
+                          periodPaymentBasis === m.id
+                            ? "bg-blue-600 text-white border-blue-600"
+                            : "bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800"
+                        }`}
+                      >
+                        <div className="text-[10px] font-bold leading-tight">{m.label}</div>
+                        <div className={`text-[9px] font-mono ${periodPaymentBasis === m.id ? "text-blue-100" : "text-zinc-400"}`}>{m.sub}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Cutoff Scope & Advance Payroll Controls */}
+              <div className="p-3 bg-zinc-50 dark:bg-zinc-900/60 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold text-zinc-500 font-mono uppercase">Staff Included & Advance Mode</span>
+                  <label className="flex items-center gap-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={periodIsAdvance}
+                      onChange={(e) => setPeriodIsAdvance(e.target.checked)}
+                      className="rounded border-zinc-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                    />
+                    Advance Payroll Sheet
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPeriodCutoffScope("all");
+                      setPeriodSelectedEmpIds([]);
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                      periodCutoffScope === "all"
+                        ? "bg-blue-600 text-white border-blue-600"
+                        : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                    }`}
+                  >
+                    All Staff
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPeriodCutoffScope("trainees_only");
+                      const today = getBusinessDate();
+                      const activeTrainees = employees.filter(emp => isEmployeeInTraining(emp) && emp.status === "Active");
+                      const finishing = activeTrainees.filter(emp => {
+                        const tp = getTrainingProgress(emp, today);
+                        return tp.isFinishingThisWeek || tp.isCompleted;
+                      });
+                      const picks = finishing.length > 0 ? finishing : activeTrainees;
+                      setPeriodSelectedEmpIds(picks.map(e => String(e.id || e.employeeNumber)));
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                      periodCutoffScope === "trainees_only"
+                        ? "bg-amber-500 text-slate-950 border-amber-500"
+                        : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                    }`}
+                  >
+                    Trainees Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPeriodCutoffScope("custom")}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                      periodCutoffScope === "custom"
+                        ? "bg-indigo-600 text-white border-indigo-600"
+                        : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                    }`}
+                  >
+                    Custom Staff
+                  </button>
+                </div>
+
+                {(periodCutoffScope === "trainees_only" || periodIsAdvance) && (
+                  <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800 space-y-2">
+                    <span className="text-[10px] font-bold text-zinc-500 font-mono uppercase block">Trainee Payout Amount for This Cutoff</span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPeriodTraineeAllowanceMode("full_monthly");
+                          setPeriodTraineeCustomPayouts((prev) => {
+                            const next = { ...prev };
+                            periodSelectedEmpIds.forEach((id) => {
+                              next[id] = { option: "full", amount: 5000 };
+                            });
+                            return next;
+                          });
+                        }}
+                        className={`p-2 rounded-lg border text-left text-[11px] cursor-pointer ${
+                          periodTraineeAllowanceMode === "full_monthly"
+                            ? "bg-amber-50 dark:bg-amber-950/40 border-amber-500 text-amber-900 dark:text-amber-200 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
+                        }`}
+                      >
+                        Full (₱5,000)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPeriodTraineeAllowanceMode("cutoff_half");
+                          setPeriodTraineeCustomPayouts((prev) => {
+                            const next = { ...prev };
+                            periodSelectedEmpIds.forEach((id) => {
+                              next[id] = { option: "half", amount: 2500 };
+                            });
+                            return next;
+                          });
+                        }}
+                        className={`p-2 rounded-lg border text-left text-[11px] cursor-pointer ${
+                          periodTraineeAllowanceMode === "cutoff_half"
+                            ? "bg-blue-50 dark:bg-blue-950/40 border-blue-500 text-blue-900 dark:text-blue-200 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
+                        }`}
+                      >
+                        Half (₱2,500)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPeriodTraineeAllowanceMode("advanced");
+                          setPeriodTraineeCustomPayouts((prev) => {
+                            const next = { ...prev };
+                            periodSelectedEmpIds.forEach((id) => {
+                              next[id] = {
+                                option: "advanced",
+                                amount: periodTraineeDefaultAdvanceAmt,
+                                alreadyAdvanced: Math.max(0, 5000 - periodTraineeDefaultAdvanceAmt)
+                              };
+                            });
+                            return next;
+                          });
+                        }}
+                        className={`p-2 rounded-lg border text-left text-[11px] cursor-pointer ${
+                          periodTraineeAllowanceMode === "advanced"
+                            ? "bg-purple-50 dark:bg-purple-950/40 border-purple-500 text-purple-900 dark:text-purple-200 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
+                        }`}
+                      >
+                        He Advanced
+                      </button>
+                    </div>
+                    {periodTraineeAllowanceMode === "advanced" && (
+                      <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-purple-50/70 dark:bg-purple-950/20 border border-purple-200 dark:border-purple-800/60">
+                        <span className="text-[10px] font-bold text-purple-800 dark:text-purple-200">
+                          Default Pay Due This Cutoff (₱0 if already fully advanced):
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          step="100"
+                          value={periodTraineeDefaultAdvanceAmt}
+                          onChange={(e) => setPeriodTraineeDefaultAdvanceAmt(Math.max(0, parseFloat(e.target.value) || 0))}
+                          className="w-24 text-right font-mono font-bold text-xs px-2 py-1 rounded bg-white dark:bg-zinc-900 border border-purple-300 dark:border-purple-700 dark:text-white"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {periodCutoffScope !== "all" && (
+                  <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800 space-y-1.5">
+                    <span className="text-[10px] font-bold text-zinc-500 font-mono uppercase block">
+                      Select {periodCutoffScope === "trainees_only" ? "Trainees" : "Employees"} Included ({periodSelectedEmpIds.length} selected)
+                    </span>
+                    <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
+                      {employees
+                        .filter(emp => periodCutoffScope === "trainees_only" ? isEmployeeInTraining(emp) : emp.status === "Active")
+                        .map(emp => {
+                          const empKey = String(emp.id || emp.employeeNumber);
+                          const checked = periodSelectedEmpIds.includes(empKey);
+                          const isTraineeItem = isEmployeeInTraining(emp);
+                          const tp = isTraineeItem ? getTrainingProgress(emp, getBusinessDate()) : null;
+                          const empAllow = emp.allowance && emp.allowance > 0 ? emp.allowance : 5000;
+                          const defaultOpt: TraineePayoutOption =
+                            periodTraineeAllowanceMode === "full_monthly"
+                              ? "full"
+                              : periodTraineeAllowanceMode === "advanced"
+                              ? "advanced"
+                              : "half";
+                          const customEntry = periodTraineeCustomPayouts[empKey];
+                          const curOpt: TraineePayoutOption = customEntry?.option || emp.traineePayoutOption || defaultOpt;
+                          const curPayAmt =
+                            customEntry?.amount ??
+                            (curOpt === "full" ? empAllow : curOpt === "half" ? empAllow / 2 : periodTraineeDefaultAdvanceAmt);
+
+                          return (
+                            <div
+                              key={empKey}
+                              className="flex flex-col gap-1.5 p-1.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200/70 dark:border-zinc-800 text-xs"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="flex items-center gap-2 min-w-0 cursor-pointer flex-1">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => {
+                                      setPeriodSelectedEmpIds(prev =>
+                                        prev.includes(empKey) ? prev.filter(id => id !== empKey) : [...prev, empKey]
+                                      );
+                                    }}
+                                    className="rounded border-zinc-300 text-amber-500 focus:ring-amber-500 cursor-pointer"
+                                  />
+                                  <span className="font-semibold truncate text-zinc-800 dark:text-zinc-200">{emp.fullName}</span>
+                                </label>
+                                {tp && (
+                                  <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0 ${
+                                    tp.isFinishingThisWeek || tp.isCompleted
+                                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold"
+                                      : "bg-zinc-100 dark:bg-zinc-800 text-zinc-500"
+                                  }`}>
+                                    {tp.isCompleted ? "Done" : tp.isFinishingThisWeek ? `Done ${tp.endDate}` : `Ends ${tp.endDate}`}
+                                  </span>
+                                )}
+                              </div>
+
+                              {checked && isTraineeItem && (
+                                <div className="flex items-center justify-between gap-2 pl-6 pt-1 border-t border-zinc-100 dark:border-zinc-900">
+                                  <div className="flex items-center gap-1">
+                                    {(["full", "half", "advanced"] as TraineePayoutOption[]).map((opt) => (
+                                      <button
+                                        key={opt}
+                                        type="button"
+                                        onClick={() => {
+                                          const nextAmt =
+                                            opt === "full"
+                                              ? empAllow
+                                              : opt === "half"
+                                              ? empAllow / 2
+                                              : Math.max(0, empAllow - Number(emp.traineeAdvancedAmount ?? empAllow));
+                                          setPeriodTraineeCustomPayouts((prev) => ({
+                                            ...prev,
+                                            [empKey]: {
+                                              option: opt,
+                                              amount: nextAmt,
+                                              alreadyAdvanced: opt === "advanced" ? Math.max(0, empAllow - nextAmt) : 0
+                                            }
+                                          }));
+                                        }}
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer border ${
+                                          curOpt === opt
+                                            ? opt === "full"
+                                              ? "bg-amber-500 text-slate-950 border-amber-500"
+                                              : opt === "half"
+                                              ? "bg-blue-600 text-white border-blue-600"
+                                              : "bg-purple-600 text-white border-purple-600"
+                                            : "bg-zinc-50 dark:bg-zinc-900 text-zinc-500 border-zinc-200 dark:border-zinc-800"
+                                        }`}
+                                      >
+                                        {opt === "full" ? "Full" : opt === "half" ? "Half" : "He Adv"}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  {curOpt === "advanced" && (
+                                    <div className="flex items-center gap-1">
+                                      <span className="text-[9px] text-zinc-500 font-mono">Pay ₱</span>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="100"
+                                        value={curPayAmt}
+                                        onChange={(e) => {
+                                          const v = Math.max(0, parseFloat(e.target.value) || 0);
+                                          setPeriodTraineeCustomPayouts((prev) => ({
+                                            ...prev,
+                                            [empKey]: {
+                                              option: "advanced",
+                                              amount: v,
+                                              alreadyAdvanced: Math.max(0, empAllow - v)
+                                            }
+                                          }));
+                                        }}
+                                        className="w-16 text-right font-mono font-bold text-[10px] px-1.5 py-0.5 rounded bg-zinc-50 dark:bg-zinc-900 border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300"
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Philippine Labor Law Statutory Options */}
@@ -4846,10 +6611,12 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 <div className="space-y-1 text-zinc-800 dark:text-zinc-300">
                   <p>EMPLOYEE: <strong>{selectedPayslip.fullName}</strong></p>
                   <p>EMP ID: <span className="font-semibold">{selectedPayslip.employeeNumber}</span></p>
+                  <p>SHIFT: <span className="font-semibold">{selectedPayslip.shiftScheduleLabel || (selectedPayslip.shiftGroup === "morning" ? "Morning Shift (Mon–Fri)" : "Evening Shift (Mon–Sat)")}</span></p>
                 </div>
                 <div className="space-y-1 text-zinc-800 dark:text-zinc-400">
                   <p>CUTOFF PERIOD: <span className="font-semibold">{selectedPayslip.cutoffPeriodId}</span></p>
-                  <p>DAYS TRACKED: <span className="font-bold">10 business days</span></p>
+                  <p>SCHEDULED DAYS: <span className="font-bold">{selectedPayslip.scheduledWorkingDays ? `${selectedPayslip.scheduledWorkingDays} shift days` : "Per shift schedule"}</span></p>
+                  <p>PAYMENT MODE: <span className="font-semibold text-indigo-600 dark:text-indigo-400">{formatPaymentBasisLabel(selectedPayslip.paymentBasis || selectedPeriodObj?.paymentBasis)}</span></p>
                 </div>
               </div>
 
@@ -4901,7 +6668,13 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 <p className="text-[10px] font-bold text-zinc-450 uppercase mb-2">Detailed Components Breakdown</p>
                 
                 <div className="flex justify-between">
-                  <span>Prorated Basic Cutoff Salary</span>
+                  <span>
+                    {(selectedPayslip.paymentBasis || selectedPeriodObj?.paymentBasis) === "daily_rate"
+                      ? `Daily-Rate Basic Cutoff Salary (${selectedPayslip.presentDays || 0} days present)`
+                      : (selectedPayslip.paymentBasis || selectedPeriodObj?.paymentBasis) === "fixed_cutoff"
+                      ? "Fixed Semi-Monthly Basic Cutoff Salary"
+                      : "Prorated Basic Cutoff Salary"}
+                  </span>
                   <span className="font-mono">{currency}{(selectedPayslip.basicSalary || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
                 </div>
 
@@ -7222,6 +8995,324 @@ Official electronic payroll notification. Printable payslip statement is accessi
                       <span>Send Official Email</span>
                     </>
                   )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BOSS ADVANCE TRAINEE PAYROLL SHEET MODAL (CSV / GOOGLE SHEETS / PDF) */}
+      {isTraineeAdvanceSheetOpen && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 z-55 animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-zinc-950 border border-amber-300/70 dark:border-amber-800/60 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200">
+            <div className="px-6 py-4 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/50 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shadow-xs shrink-0">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-zinc-900 dark:text-white uppercase tracking-wide">
+                    Advance Trainee Payroll Sheet (For Boss)
+                  </h3>
+                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                    Isolate trainees finishing training this week, adjust advance allowance, and export straight to Google Sheets / CSV / PDF
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsTraineeAdvanceSheetOpen(false)}
+                className="p-1.5 text-zinc-400 hover:text-zinc-800 dark:hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 overflow-y-auto flex-1">
+              {/* Filter & Mode Controls */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-zinc-50 dark:bg-zinc-900/60 p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">1. Filter Trainees</label>
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setAdvanceSheetScope("finishing_this_week")}
+                      className={`px-2 py-1.5 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                        advanceSheetScope === "finishing_this_week"
+                          ? "bg-emerald-600 text-white border-emerald-600"
+                          : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                      }`}
+                    >
+                      Done This Wk
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdvanceSheetScope("all_trainees")}
+                      className={`px-2 py-1.5 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                        advanceSheetScope === "all_trainees"
+                          ? "bg-amber-500 text-slate-950 border-amber-500"
+                          : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                      }`}
+                    >
+                      All Trainees
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdvanceSheetScope("custom")}
+                      className={`px-2 py-1.5 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                        advanceSheetScope === "custom"
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800"
+                      }`}
+                    >
+                      All Staff
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">2. Reference Week Date</label>
+                  <input
+                    type="date"
+                    value={advanceSheetRefDate}
+                    onChange={(e) => setAdvanceSheetRefDate(e.target.value)}
+                    className="w-full text-xs px-3 py-1.5 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg font-mono font-bold dark:text-white"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-zinc-500 font-mono uppercase">3. Default Payout Mode</label>
+                  <select
+                    value={advanceSheetPayoutMode}
+                    onChange={(e) => {
+                      const val = e.target.value as "full_5000" | "cutoff_2500" | "he_advanced" | "cutoff_net";
+                      setAdvanceSheetPayoutMode(val);
+                      setAdvanceSheetRowOptions({});
+                      setAdvanceSheetAlreadyAdvanced({});
+                      setAdvanceSheetCustomAmounts({});
+                    }}
+                    className="w-full text-xs px-3 py-1.5 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg font-mono font-bold dark:text-white"
+                  >
+                    <option value="full_5000">Full 1-Month Allowance (₱5,000)</option>
+                    <option value="cutoff_2500">Half / 1 Cutoff Share (₱2,500)</option>
+                    <option value="he_advanced">He Advanced (Already Paid / Custom Due)</option>
+                    <option value="cutoff_net">Use Current Cutoff Setting</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Editable Trainee Advance Sheet Table */}
+              <div className="border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  {traineeAdvanceSheetRows.length === 0 ? (
+                    <div className="p-10 text-center text-zinc-500 space-y-2">
+                      <GraduationCap className="w-9 h-9 mx-auto text-amber-400 opacity-80" />
+                      <p className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
+                        No trainees matched completion in this specific week ({advanceSheetRefDate}).
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setAdvanceSheetScope("all_trainees")}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                      >
+                        Show All Active Trainees Instead
+                      </button>
+                    </div>
+                  ) : (
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-zinc-100 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-[10px] font-mono uppercase text-zinc-500 font-bold">
+                          <th className="py-2.5 px-3 text-center">INCLUDE</th>
+                          <th className="py-2.5 px-3">TRAINEE / ID</th>
+                          <th className="py-2.5 px-3">START → END DATES</th>
+                          <th className="py-2.5 px-3">STATUS</th>
+                          <th className="py-2.5 px-3">PAYOUT OPTION (FULL / HALF / HE ADVANCED)</th>
+                          <th className="py-2.5 px-3 text-right">PAYABLE (₱)</th>
+                          <th className="py-2.5 px-3">SHEET REMARKS</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                        {traineeAdvanceSheetRows.map((row) => (
+                          <tr key={row.empKey} className={row.isSelected ? "bg-white dark:bg-zinc-950" : "opacity-50 bg-zinc-50 dark:bg-zinc-900/40"}>
+                            <td className="py-2.5 px-3 text-center">
+                              <input
+                                type="checkbox"
+                                checked={row.isSelected}
+                                onChange={() =>
+                                  setAdvanceSheetSelectedIds((prev) => ({
+                                    ...prev,
+                                    [row.empKey]: !row.isSelected
+                                  }))
+                                }
+                                className="rounded border-zinc-300 text-amber-500 focus:ring-amber-500 cursor-pointer"
+                              />
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-bold text-zinc-900 dark:text-white">{row.emp.fullName}</div>
+                              <div className="text-[10px] font-mono text-zinc-500">#{row.emp.employeeNumber} · Basic ₱0 · No OT</div>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                              {row.tp.startDate} → <strong className="text-zinc-900 dark:text-white">{row.tp.endDate}</strong>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                                  row.isDoneThisWeek
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40"
+                                    : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40"
+                                }`}
+                              >
+                                {row.statusLabel}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="space-y-1.5">
+                                <div className="inline-flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-900 p-0.5 rounded-lg border border-zinc-200 dark:border-zinc-800">
+                                  {(["full", "half", "advanced"] as TraineePayoutOption[]).map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      onClick={() => {
+                                        setAdvanceSheetRowOptions((prev) => ({ ...prev, [row.empKey]: opt }));
+                                        setAdvanceSheetCustomAmounts((prev) => {
+                                          const next = { ...prev };
+                                          delete next[row.empKey];
+                                          return next;
+                                        });
+                                        if (opt === "advanced" && advanceSheetAlreadyAdvanced[row.empKey] === undefined) {
+                                          setAdvanceSheetAlreadyAdvanced((prev) => ({
+                                            ...prev,
+                                            [row.empKey]: row.emp.traineeAdvancedAmount ?? row.monthlyAllow
+                                          }));
+                                        }
+                                      }}
+                                      className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer transition-colors ${
+                                        row.payoutOption === opt
+                                          ? opt === "full"
+                                            ? "bg-amber-500 text-slate-950"
+                                            : opt === "half"
+                                            ? "bg-blue-600 text-white"
+                                            : "bg-purple-600 text-white"
+                                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                                      }`}
+                                    >
+                                      {opt === "full" ? "Full" : opt === "half" ? "Half" : "He Advanced"}
+                                    </button>
+                                  ))}
+                                </div>
+                                {row.payoutOption === "advanced" && (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] font-mono text-purple-600 dark:text-purple-300 whitespace-nowrap">
+                                      Adv ₱
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="100"
+                                      value={row.alreadyAdvanced}
+                                      onChange={(e) => {
+                                        const taken = Math.max(0, parseFloat(e.target.value) || 0);
+                                        setAdvanceSheetAlreadyAdvanced((prev) => ({ ...prev, [row.empKey]: taken }));
+                                        setAdvanceSheetCustomAmounts((prev) => {
+                                          const next = { ...prev };
+                                          delete next[row.empKey];
+                                          return next;
+                                        });
+                                      }}
+                                      className="w-20 text-right font-mono font-bold text-[11px] px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950/40 border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-200"
+                                      title="Amount trainee already advanced before this sheet"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <input
+                                type="number"
+                                min="0"
+                                step="100"
+                                value={row.advancePay}
+                                onChange={(e) =>
+                                  setAdvanceSheetCustomAmounts((prev) => ({
+                                    ...prev,
+                                    [row.empKey]: parseFloat(e.target.value) || 0
+                                  }))
+                                }
+                                className="w-24 text-right font-mono font-bold px-2 py-1 rounded-lg bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-emerald-600 dark:text-emerald-400"
+                              />
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <input
+                                type="text"
+                                value={row.note}
+                                onChange={(e) =>
+                                  setAdvanceSheetCustomNotes((prev) => ({
+                                    ...prev,
+                                    [row.empKey]: e.target.value
+                                  }))
+                                }
+                                className="w-full min-w-[160px] text-[11px] px-2 py-1 rounded-lg bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300"
+                              />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+
+              {/* Total Capital Summary Bar */}
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-4 rounded-xl bg-zinc-900 text-white border border-zinc-800">
+                <div>
+                  <span className="text-[10px] font-mono uppercase text-zinc-400 block">
+                    Total Advance Trainee Payout ({selectedAdvanceRows.length} Selected)
+                  </span>
+                  <span className="text-xs text-zinc-300">
+                    Fixed allowance only · Zero OT & Zero Basic pay included
+                  </span>
+                </div>
+                <div className="text-2xl font-black font-mono text-amber-400">
+                  {currency}{totalAdvanceSheetPayable.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </div>
+              </div>
+            </div>
+
+            {/* Footer Export Actions */}
+            <div className="px-6 py-4 bg-zinc-50 dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsTraineeAdvanceSheetOpen(false)}
+                className="px-4 py-2 text-xs font-bold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 rounded-xl cursor-pointer"
+              >
+                Close
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyTraineeSheetTSV}
+                  className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <Copy className="w-3.5 h-3.5 text-amber-300" />
+                  Copy for Google Sheets
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadTraineeSheetCSV}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Download .CSV Sheet
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadTraineeAdvancePDF}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Boss Advance PDF
                 </button>
               </div>
             </div>

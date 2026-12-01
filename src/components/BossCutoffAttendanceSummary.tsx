@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from "react";
 import { Employee, Attendance, PayrollPeriod, LeaveRequest, NoWorkDay } from "../types";
-import { formatTo12Hour, getBusinessDate, calculateLateMinutes } from "../utils";
+import { formatTo12Hour, getBusinessDate, calculateLateMinutes, isEmployeeScheduledWorkingDay, getEmployeeShiftSummaryLabel } from "../utils";
 import { 
   FileDown, 
   Calendar, 
@@ -241,17 +241,18 @@ export default function BossCutoffAttendanceSummary({
         let curr = new Date(req.startDate);
         const end = new Date(req.endDate);
         while (curr <= end) {
-          const day = curr.getDay();
-          if (day !== 0 && day !== 6) {
-            const y = curr.getFullYear();
-            const m = String(curr.getMonth() + 1).padStart(2, "0");
-            const d = String(curr.getDate()).padStart(2, "0");
-            const dStr = `${y}-${m}-${d}`;
-            if (dStr >= customStartDate && dStr <= customEndDate) {
-              if (req.type === "Paid Leave") paidLeaveDateSet.add(dStr);
-              else if (req.type === "Birthday Leave") bdayLeaveDateSet.add(dStr);
-              else paidLeaveDateSet.add(dStr);
-            }
+          const y = curr.getFullYear();
+          const m = String(curr.getMonth() + 1).padStart(2, "0");
+          const d = String(curr.getDate()).padStart(2, "0");
+          const dStr = `${y}-${m}-${d}`;
+          if (
+            dStr >= customStartDate &&
+            dStr <= customEndDate &&
+            isEmployeeScheduledWorkingDay(emp, dStr, { workHourStart, workHourEnd })
+          ) {
+            if (req.type === "Paid Leave") paidLeaveDateSet.add(dStr);
+            else if (req.type === "Birthday Leave") bdayLeaveDateSet.add(dStr);
+            else paidLeaveDateSet.add(dStr);
           }
           curr.setDate(curr.getDate() + 1);
         }
@@ -310,6 +311,8 @@ export default function BossCutoffAttendanceSummary({
 
       const daysBreakdown: DayBreakdown[] = datesInRange.map(dateObj => {
         const dStr = dateObj.dateStr;
+        const isScheduledWorkDay = isEmployeeScheduledWorkingDay(emp, dStr, { workHourStart, workHourEnd });
+        const isRestDayForEmp = !isScheduledWorkDay;
         const noWorkEntry = noWorkMap.get(dStr);
         const log = logMap.get(dStr);
         const isPaidLeave = paidLeaveDateSet.has(dStr) || log?.status === "Paid Leave";
@@ -323,7 +326,7 @@ export default function BossCutoffAttendanceSummary({
           return {
             date: dStr,
             dayOfWeek: dateObj.dayOfWeek,
-            isWeekend: dateObj.isWeekend,
+            isWeekend: isRestDayForEmp,
             timeIn: null,
             timeOut: null,
             hoursWorked: 8,
@@ -342,7 +345,7 @@ export default function BossCutoffAttendanceSummary({
           return {
             date: dStr,
             dayOfWeek: dateObj.dayOfWeek,
-            isWeekend: dateObj.isWeekend,
+            isWeekend: isRestDayForEmp,
             timeIn: null,
             timeOut: null,
             hoursWorked: 8,
@@ -361,7 +364,7 @@ export default function BossCutoffAttendanceSummary({
               return {
                 date: dStr,
                 dayOfWeek: dateObj.dayOfWeek,
-                isWeekend: dateObj.isWeekend,
+                isWeekend: isRestDayForEmp,
                 timeIn: null,
                 timeOut: null,
                 hoursWorked: 0,
@@ -372,11 +375,26 @@ export default function BossCutoffAttendanceSummary({
                 notes: `No Work Day: ${noWorkEntry.label} (Not Absent / No Pay)`
               };
             }
+            if (isRestDayForEmp) {
+              return {
+                date: dStr,
+                dayOfWeek: dateObj.dayOfWeek,
+                isWeekend: true,
+                timeIn: null,
+                timeOut: null,
+                hoursWorked: 0,
+                otHours: 0,
+                status: "Rest Day",
+                isLate: false,
+                lateMinutes: 0,
+                notes: "Scheduled Rest Day"
+              };
+            }
             absentCount++;
             return {
               date: dStr,
               dayOfWeek: dateObj.dayOfWeek,
-              isWeekend: dateObj.isWeekend,
+              isWeekend: isRestDayForEmp,
               timeIn: null,
               timeOut: null,
               hoursWorked: 0,
@@ -397,7 +415,7 @@ export default function BossCutoffAttendanceSummary({
             return {
               date: dStr,
               dayOfWeek: dateObj.dayOfWeek,
-              isWeekend: dateObj.isWeekend,
+              isWeekend: isRestDayForEmp,
               timeIn: null,
               timeOut: null,
               hoursWorked: log.hoursWorked || 8,
@@ -427,7 +445,7 @@ export default function BossCutoffAttendanceSummary({
           return {
             date: dStr,
             dayOfWeek: dateObj.dayOfWeek,
-            isWeekend: dateObj.isWeekend,
+            isWeekend: isRestDayForEmp,
             timeIn: log.timeIn ? formatTo12Hour(log.timeIn) : "—",
             timeOut: log.timeOut ? formatTo12Hour(log.timeOut) : (log.timeIn ? "In Progress" : "—"),
             hoursWorked: hw,
@@ -435,12 +453,12 @@ export default function BossCutoffAttendanceSummary({
             status: isL ? "Late" : (log.status || "Present"),
             isLate: isL,
             lateMinutes: effectiveLateMinutes,
-            notes: log.isLateExcused ? "Late Excused" : (noWorkEntry ? `Worked on No Work Day (${noWorkEntry.label})` : undefined)
+            notes: log.isLateExcused ? "Late Excused" : (noWorkEntry ? `Worked on No Work Day (${noWorkEntry.label})` : (isRestDayForEmp ? "Rest Day Shift" : undefined))
           };
         }
 
         // No log found
-        if (!dateObj.isWeekend) {
+        if (isScheduledWorkDay) {
           if (noWorkEntry) {
             // Declared Company No Work Day: Not an absence! No pay unless leave was used.
             return {
@@ -458,7 +476,7 @@ export default function BossCutoffAttendanceSummary({
             };
           }
 
-          // If weekday is in past or today, count as Absent
+          // If scheduled working day is in past or today, count as Absent
           if (dStr <= todayStr) {
             absentCount++;
             return {
@@ -475,7 +493,7 @@ export default function BossCutoffAttendanceSummary({
               notes: "No attendance logged"
             };
           } else {
-            // Future weekday in cutoff
+            // Future scheduled workday in cutoff
             return {
               date: dStr,
               dayOfWeek: dateObj.dayOfWeek,
@@ -492,7 +510,7 @@ export default function BossCutoffAttendanceSummary({
           }
         }
 
-        // Weekend without log
+        // Scheduled rest day without log
         return {
           date: dStr,
           dayOfWeek: dateObj.dayOfWeek,
@@ -504,7 +522,7 @@ export default function BossCutoffAttendanceSummary({
           status: "Rest Day",
           isLate: false,
           lateMinutes: 0,
-          notes: "Scheduled Weekend"
+          notes: "Scheduled Rest Day"
         };
       });
 
@@ -524,7 +542,7 @@ export default function BossCutoffAttendanceSummary({
         days: daysBreakdown
       };
     });
-  }, [employees, attendance, requests, datesInRange, customStartDate, customEndDate]);
+  }, [employees, attendance, requests, datesInRange, customStartDate, customEndDate, workHourStart, workHourEnd, gracePeriodMinutes, noWorkMap]);
 
   // Overall Cutoff Aggregates
   const overallMetrics = useMemo(() => {
@@ -793,7 +811,8 @@ export default function BossCutoffAttendanceSummary({
         doc.setFont("helvetica", "normal");
         doc.setFontSize(7.5);
         doc.setTextColor(100, 116, 139);
-        doc.text(`Position: ${s.employee.position || "Graphic Designer"}  |  Dept: ${s.employee.department || "Graphic Design"}`, margin + 4, y + 14);
+        const shiftTextPdf = getEmployeeShiftSummaryLabel(s.employee, { workHourStart, workHourEnd });
+        doc.text(`Position: ${s.employee.position || "Graphic Designer"}  |  Shift: ${shiftTextPdf}`, margin + 4, y + 14);
 
         // Stats Badges on right side
         const badgeX = margin + 98;
@@ -1260,6 +1279,21 @@ export default function BossCutoffAttendanceSummary({
                         <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 font-bold">
                           #{emp.employeeNumber}
                         </span>
+                        {(() => {
+                          const sInfo = getEmployeeShiftSummaryLabel(emp, undefined, customStartDate);
+                          return (
+                            <span
+                              className={`text-[9px] font-mono px-1.5 py-0.5 rounded font-bold border ${
+                                sInfo.group === "morning"
+                                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                                  : "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+                              }`}
+                              title={`${sInfo.title} · ${sInfo.timeRange}`}
+                            >
+                              {sInfo.group === "morning" ? `☀️ Morning (${sInfo.daysPattern})` : `🌙 Evening (${sInfo.daysPattern})`}
+                            </span>
+                          );
+                        })()}
                         {emp.status === "Resigned" && (
                           <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/30 font-semibold uppercase">
                             Resigned

@@ -57,7 +57,7 @@ import DevotionFlyerCard from "./DevotionFlyerCard";
 import EmployeeSearchInput from "./EmployeeSearchInput";
 import { jsPDF } from "jspdf";
 import { maintainRollingSchedule } from "../utils/devotionScheduler";
-import { calculateAttendanceHours, getLiveTimerSeconds, ensureEmployee002Exists, formatTo12Hour, getBusinessDate, getEmployeeSchedule, getBirthdayWeekInfo, getManilaTimeString, getManilaDateString, isEmployeeInTraining, getTrainingProgress } from "../utils";
+import { calculateAttendanceHours, getLiveTimerSeconds, ensureEmployee002Exists, formatTo12Hour, getBusinessDate, getBusinessDateForEmployee, getDefaultBreakWindow, getEmployeeSchedule, getEmployeeShiftSummaryLabel, isOvernightShift, isQualifyingNightShift, getBirthdayWeekInfo, getManilaTimeString, getManilaDateString, isEmployeeInTraining, getTrainingProgress } from "../utils";
 
 // Real-time calculated working hours timer
 
@@ -415,18 +415,39 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
       autoBreakHandledRef.current[attId] = {};
     }
 
-    // Determine configured break window (defaults dynamically to settings or DST 03:00 - 04:00)
-    const breakStartStr = settings?.breakStart || "03:00";
-    const breakEndStr = settings?.breakEnd || "04:00";
+    const empSched = getEmployeeSchedule(verifiedEmployee, settings);
+    const activeShiftStart = todayAttendance.shiftStart || empSched.workHourStart;
+    const activeShiftEnd = todayAttendance.shiftEnd || empSched.workHourEnd;
+    const dynBreak = getDefaultBreakWindow(activeShiftStart, activeShiftEnd);
+    const overnight = isOvernightShift(activeShiftStart, activeShiftEnd);
+
+    // For evening/overnight shifts respect configured break if provided; for morning/day shifts use shift's break window
+    const breakStartStr = overnight ? (settings?.breakStart || dynBreak.breakStart) : dynBreak.breakStart;
+    const breakEndStr = overnight ? (settings?.breakEnd || dynBreak.breakEnd) : dynBreak.breakEnd;
+
+    const toMins = (str: string) => {
+      const [hh, mm = 0] = String(str || "00:00").split(":").map(Number);
+      return (isNaN(hh) ? 0 : hh) * 60 + (isNaN(mm) ? 0 : mm);
+    };
+    const shiftStartMins = toMins(activeShiftStart);
+    const toTimelineOffset = (mins: number) => {
+      let adj = mins;
+      if (overnight && adj < shiftStartMins - 180) adj += 1440;
+      return adj - shiftStartMins;
+    };
+
     const [bStartH, bStartM = 0] = breakStartStr.split(":").map(Number);
     const [bEndH, bEndM = 0] = breakEndStr.split(":").map(Number);
 
     const currentH = currentTime.getHours();
     const currentM = currentTime.getMinutes();
+    const nowOffset = toTimelineOffset(currentH * 60 + currentM);
+    const bStartOffset = toTimelineOffset(bStartH * 60 + bStartM);
+    const bEndOffset = toTimelineOffset(bEndH * 60 + bEndM);
 
-    // Check if within break window
-    const isPastBreakStart = currentH > bStartH || (currentH === bStartH && currentM >= bStartM);
-    const isPastBreakEnd = currentH > bEndH || (currentH === bEndH && currentM >= bEndM);
+    // Check if within break window relative to shift timeline
+    const isPastBreakStart = nowOffset >= bStartOffset;
+    const isPastBreakEnd = nowOffset >= bEndOffset;
 
     // Auto-start break when reaching scheduled break start time
     if (
@@ -462,10 +483,10 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
       return;
     }
 
-    // Auto-end break when reaching scheduled break end time
+    // Auto-end break when reaching scheduled break end time within shift
     if (
       isPastBreakEnd && 
-      currentH < 12 && 
+      nowOffset < bEndOffset + 480 && 
       todayAttendance.status === "On Break" && 
       todayAttendance.currentBreakStart &&
       !autoBreakHandledRef.current[attId].ended
@@ -474,14 +495,16 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
       autoBreakHandledRef.current[attId].ended = true;
       const timeStr = `${String(bEndH).padStart(2, "0")}:${String(bEndM).padStart(2, "0")}:00`;
       const docRef = doc(db, "attendance", attId);
-      const todayStr = getBusinessDate();
+      const todayStr = getBusinessDateForEmployee(verifiedEmployee, settings);
 
       let diffSecs = 3600;
       try {
         const bStart = new Date(`${todayStr}T${todayAttendance.currentBreakStart}`);
         const bEnd = new Date(`${todayStr}T${timeStr}`);
         if (!isNaN(bStart.getTime()) && !isNaN(bEnd.getTime())) {
-          diffSecs = Math.max(0, Math.floor((bEnd.getTime() - bStart.getTime()) / 1000));
+          let rawDiff = Math.floor((bEnd.getTime() - bStart.getTime()) / 1000);
+          if (rawDiff < 0) rawDiff += 86400;
+          diffSecs = Math.max(0, rawDiff);
         }
       } catch {
         diffSecs = 3600;
@@ -525,7 +548,7 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
     }
     
     setFetchingAttendance(true);
-    const todayStr = getBusinessDate();
+    const todayStr = getBusinessDateForEmployee(verifiedEmployee, settings);
     const q = query(
       collection(db, "attendance"),
       where("employeeId", "==", verifiedEmployee.id),
@@ -546,7 +569,7 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
     });
     
     return () => unsub();
-  }, [verifiedEmployee]);
+  }, [verifiedEmployee, settings]);
 
   // Fetch corporate announcements
   const fetchBulletins = async () => { /* Replaced by listener */ };
@@ -1346,7 +1369,7 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
 
     try {
       setIsSubmittingPunch(true);
-      const todayStr = getBusinessDate();
+      const todayStr = getBusinessDateForEmployee(verifiedEmployee, settings);
       const timeStr = getManilaTimeString();
       const docId = `${verifiedEmployee.id}_${todayStr}`;
 
@@ -1389,7 +1412,8 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
         status: math.lateMinutes > 0 ? "Late" : "Present",
         shiftStart: workHourStart,
         shiftEnd: workHourEnd,
-        requiredHours: requiredHours
+        requiredHours: requiredHours,
+        isNightShiftAssignment: isQualifyingNightShift(workHourStart, workHourEnd, timeStr)
       };
 
       // 1. Instant optimistic local update - UI reflects punch immediately without lag
@@ -1560,10 +1584,15 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
       const requiredHours = todayAttendance.requiredHours || empSched.requiredHours;
       const dstOffset = settings?.dstOffset || 0;
 
+      const dynBreak = getDefaultBreakWindow(workHourStart, workHourEnd);
+      const overnight = isOvernightShift(workHourStart, workHourEnd);
+      const effectiveBreakStart = todayAttendance.breakStart || (overnight && settings?.breakStart ? settings.breakStart : dynBreak.breakStart);
+      const effectiveBreakEnd = todayAttendance.breakEnd || (overnight && settings?.breakEnd ? settings.breakEnd : dynBreak.breakEnd);
+
       const math = calculateAttendanceHours(
         todayAttendance.timeIn,
-        todayAttendance.breakStart || settings?.breakStart || "02:00",
-        todayAttendance.breakEnd || settings?.breakEnd || "03:00",
+        effectiveBreakStart,
+        effectiveBreakEnd,
         timeOutStr,
         workHourStart,
         workHourEnd,
@@ -1587,10 +1616,17 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
         shiftStart: workHourStart,
         shiftEnd: workHourEnd,
         requiredHours: requiredHours,
+        isNightShiftAssignment: todayAttendance.isNightShiftAssignment || isQualifyingNightShift(workHourStart, workHourEnd, todayAttendance.timeIn),
         timezone: "Asia/Manila",
         syncStatus: isOnline ? "SYNCED" : "PENDING_SYNC",
         updatedAt: Date.now()
       };
+      if (!todayAttendance.breakStart && math.computedBreakStart) {
+        updatePayload.breakStart = math.computedBreakStart;
+      }
+      if (!todayAttendance.breakEnd && math.computedBreakEnd) {
+        updatePayload.breakEnd = math.computedBreakEnd;
+      }
 
       // 1. Instant optimistic update
       setTodayAttendance(prev => prev ? ({ ...prev, ...updatePayload }) : null);
@@ -4577,9 +4613,30 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
                       // If an override is active, it takes immediate precedence over previously saved shiftStart
                       const activeShiftStart = activeShift.isOverride ? activeShift.workHourStart : (todayAttendance?.shiftStart || activeShift.workHourStart);
                       const activeShiftEnd = activeShift.isOverride ? activeShift.workHourEnd : (todayAttendance?.shiftEnd || activeShift.workHourEnd);
+                      const activeDynBreak = getDefaultBreakWindow(activeShiftStart, activeShiftEnd);
+                      const shiftSummaryText = verifiedEmployee
+                        ? (() => {
+                            const sInfo = getEmployeeShiftSummaryLabel(verifiedEmployee, settings);
+                            return `${sInfo.title} · ${sInfo.timeRange}`;
+                          })()
+                        : `${formatTo12Hour(activeShiftStart)} – ${formatTo12Hour(activeShiftEnd)}`;
+                      const shiftBusinessDate = verifiedEmployee ? getBusinessDateForEmployee(verifiedEmployee, settings) : getBusinessDate();
+                      const isEveningShift = isOvernightShift(activeShiftStart, activeShiftEnd);
 
                       return (
                         <div className="space-y-1">
+                          <div className="flex flex-wrap items-center justify-center gap-1.5 pb-1">
+                            <span className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full border uppercase tracking-wide ${
+                              isEveningShift
+                                ? "bg-indigo-500/10 text-indigo-400 border-indigo-500/25"
+                                : "bg-amber-500/10 text-amber-500 border-amber-500/25"
+                            }`}>
+                              {shiftSummaryText}
+                            </span>
+                            <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-zinc-200/60 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                              Shift Date: {shiftBusinessDate}
+                            </span>
+                          </div>
                           <p className="text-[11px] font-mono font-bold text-blue-600 dark:text-blue-400 tracking-widest uppercase flex items-center justify-center gap-1.5">
                             {todayAttendance ? (
                               <>
@@ -4597,7 +4654,7 @@ export default function Portal({ onLoginStateChange, onAdminLogin }: PortalProps
                           
                           <div className="text-4xl sm:text-5xl font-black font-mono tracking-wider text-zinc-900 dark:text-white drop-shadow-sm">
                             {todayAttendance ? (
-                              getRunningWorkedTime(todayAttendance, currentTime, activeShiftStart, activeShiftEnd, settings?.dstOffset || 0)
+                              getRunningWorkedTime(todayAttendance, currentTime, activeShiftStart, activeShiftEnd, settings?.dstOffset || 0, activeDynBreak.breakStart, activeDynBreak.breakEnd)
                             ) : (
                               currentTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
                             )}

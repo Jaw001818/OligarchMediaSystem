@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { db, handleFirestoreError, OperationType, collection, addDoc, doc, updateDoc, setDoc, deleteDoc } from "../firebase";
 import { Employee, Attendance, PayrollPeriod } from "../types";
-import { calculateAttendanceHours, formatTo12Hour , getBusinessDate, getEmployeeSchedule, getScheduleTimesForLog } from "../utils";
+import { calculateAttendanceHours, formatTo12Hour, getBusinessDate, getBusinessDateForEmployee, getDefaultBreakWindow, getEmployeeSchedule, getEmployeeShiftGroup, getEmployeeShiftSummaryLabel, getScheduleTimesForLog, isLogSentToNightShift, isQualifyingNightShift } from "../utils";
 import AttendanceStatusBadges from "./AttendanceStatusBadges";
 import { 
   PlusCircle, 
@@ -21,7 +21,8 @@ import {
   RefreshCw,
   Award,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Moon
 } from "lucide-react";
 import { jsPDF } from "jspdf";
 
@@ -167,6 +168,7 @@ export default function AttendanceEditor({
   const [newOtHours, setNewOtHours] = useState("0.00");
   const [newHoursWorked, setNewHoursWorked] = useState("8.00");
   const [newEarlyInApproved, setNewEarlyInApproved] = useState(false);
+  const [newIsNightShift, setNewIsNightShift] = useState(false);
   const [addError, setAddError] = useState("");
   const [isSubmittingNew, setIsSubmittingNew] = useState(false);
 
@@ -182,6 +184,7 @@ export default function AttendanceEditor({
   const [editLateMinutes, setEditLateMinutes] = useState("");
   const [editEarlyInApproved, setEditEarlyInApproved] = useState(false);
   const [editLateExcused, setEditLateExcused] = useState(false);
+  const [editIsNightShift, setEditIsNightShift] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Custom Confirmation Dialog State (Bypasses iframe sandbox dialog blocks)
@@ -268,7 +271,8 @@ export default function AttendanceEditor({
     bEndStr: string,
     type: "add" | "edit",
     overrideEarlyIn?: boolean,
-    overrideLateExcused?: boolean
+    overrideLateExcused?: boolean,
+    overrideNightShift?: boolean
   ) => {
     const timeInFormatted = formatTimeForDB(inTimeStr);
     const timeOutFormatted = formatTimeForDB(outTimeStr);
@@ -288,9 +292,19 @@ export default function AttendanceEditor({
        const log = attendance.find(a => a.id === editingLogId);
        if (log) {
           const emp = employees.find(e => (log.employeeId && e.id === log.employeeId) || (log.employeeNumber && e.employeeNumber === log.employeeNumber));
-          const schedTimes = getScheduleTimesForLog(log, emp, { workHourStart, workHourEnd });
-          currentShiftStart = schedTimes.shiftStart;
-          currentShiftEnd = schedTimes.shiftEnd;
+          const useNight = overrideNightShift !== undefined ? overrideNightShift : editIsNightShift;
+          if (useNight) {
+            currentShiftStart = (log.shiftStart && isQualifyingNightShift(log.shiftStart, log.shiftEnd)) ? log.shiftStart : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourStart : "22:00");
+            currentShiftEnd = (log.shiftEnd && isQualifyingNightShift(log.shiftStart, log.shiftEnd)) ? log.shiftEnd : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourEnd : "07:00");
+          } else if (emp && getEmployeeShiftGroup(emp, { workHourStart, workHourEnd }) === "morning") {
+            const cleanSched = getEmployeeSchedule(emp, { workHourStart, workHourEnd }, log.date);
+            currentShiftStart = cleanSched.workHourStart;
+            currentShiftEnd = cleanSched.workHourEnd;
+          } else {
+            const schedTimes = getScheduleTimesForLog(log, emp, { workHourStart, workHourEnd });
+            currentShiftStart = schedTimes.shiftStart;
+            currentShiftEnd = schedTimes.shiftEnd;
+          }
           currentRequiredHours = log.requiredHours || (emp ? getEmployeeSchedule(emp, { workHourStart, workHourEnd }, log.date).requiredHours : 8);
           earlyInApprv = overrideEarlyIn !== undefined ? overrideEarlyIn : (log.earlyInApproved || false);
           lateExcused = overrideLateExcused !== undefined ? overrideLateExcused : (log.isLateExcused || false);
@@ -300,9 +314,19 @@ export default function AttendanceEditor({
     } else if (type === "add" && newEmployeeId) {
        const emp = employees.find(e => e.id === newEmployeeId);
        if (emp) {
-          const empSched = getEmployeeSchedule(emp, { workHourStart, workHourEnd });
-          currentShiftStart = empSched.workHourStart;
-          currentShiftEnd = empSched.workHourEnd;
+          const useNight = overrideNightShift !== undefined ? overrideNightShift : newIsNightShift;
+          const empSched = getEmployeeSchedule(emp, { workHourStart, workHourEnd }, newDate);
+          if (useNight) {
+            currentShiftStart = isQualifyingNightShift(empSched.workHourStart, empSched.workHourEnd)
+              ? empSched.workHourStart
+              : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourStart : "22:00");
+            currentShiftEnd = isQualifyingNightShift(empSched.workHourStart, empSched.workHourEnd)
+              ? empSched.workHourEnd
+              : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourEnd : "07:00");
+          } else {
+            currentShiftStart = empSched.workHourStart;
+            currentShiftEnd = empSched.workHourEnd;
+          }
           currentRequiredHours = empSched.requiredHours;
        }
     }
@@ -330,10 +354,12 @@ export default function AttendanceEditor({
     } else {
       setEditHoursWorked((math?.hoursWorked ?? 0).toFixed(2));
       setEditOtHours((math?.otHours ?? 0).toFixed(2));
+      setEditLateMinutes((math?.lateMinutes ?? 0).toString());
     }
   };
 
   const startEditing = (log: Attendance) => {
+    const emp = employees.find(e => (log.employeeId && e.id === log.employeeId) || (log.employeeNumber && e.employeeNumber === log.employeeNumber));
     setEditingLogId(log.id || null);
     setEditTimeIn(parseToTimeInput(log.timeIn));
     setEditBreakStart(parseToTimeInput(log.breakStart));
@@ -345,6 +371,7 @@ export default function AttendanceEditor({
     setEditLateMinutes(log.lateMinutes !== undefined && log.lateMinutes !== null ? log.lateMinutes.toString() : "0");
     setEditEarlyInApproved(log.earlyInApproved || false);
     setEditLateExcused(log.isLateExcused || false);
+    setEditIsNightShift(isLogSentToNightShift(log, emp, { workHourStart, workHourEnd }));
   };
 
     const handleQuickPauseToggle = async (log: any) => {
@@ -379,15 +406,19 @@ export default function AttendanceEditor({
   };
   const handleQuickTimeout = (log: any) => handleTimeOut(log);
   const resetAddForm = () => {
+    const defStart = workHourStart || "22:00";
+    const defEnd = workHourEnd || "07:00";
+    const defBreak = getDefaultBreakWindow(defStart, defEnd);
     setNewEmployeeId("");
-    setNewDate(getBusinessDate());
-    setNewTimeIn("09:00");
-    setNewTimeOut("18:00");
-    setNewBreakStart("12:00");
-    setNewBreakEnd("13:00");
+    setNewDate(getBusinessDate(undefined, { workHourStart: defStart, workHourEnd: defEnd }));
+    setNewTimeIn(defStart);
+    setNewTimeOut(defEnd);
+    setNewBreakStart(defBreak.breakStart);
+    setNewBreakEnd(defBreak.breakEnd);
     setNewStatus("Present");
     setNewHoursWorked("8.00");
     setNewOtHours("0.00");
+    setNewIsNightShift(false);
     setAddError("");
   };
 
@@ -400,9 +431,17 @@ export default function AttendanceEditor({
     const emp = employees.find(emp => emp.id === newEmployeeId);
     if (!emp) return;
 
-    const empSched = getEmployeeSchedule(emp, { workHourStart, workHourEnd });
-    const currentShiftStart = empSched.workHourStart;
-    const currentShiftEnd = empSched.workHourEnd;
+    const empSched = getEmployeeSchedule(emp, { workHourStart, workHourEnd }, newDate);
+    const currentShiftStart = newIsNightShift
+      ? (isQualifyingNightShift(empSched.workHourStart, empSched.workHourEnd)
+          ? empSched.workHourStart
+          : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourStart : "22:00"))
+      : empSched.workHourStart;
+    const currentShiftEnd = newIsNightShift
+      ? (isQualifyingNightShift(empSched.workHourStart, empSched.workHourEnd)
+          ? empSched.workHourEnd
+          : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourEnd : "07:00"))
+      : empSched.workHourEnd;
     const currentRequiredHours = empSched.requiredHours;
 
     setIsSubmittingNew(true);
@@ -423,7 +462,7 @@ export default function AttendanceEditor({
         dstOffset,
         0,
         null,
-        false,
+        newEarlyInApproved,
         gracePeriodMinutes,
         false,
         undefined,
@@ -433,6 +472,7 @@ export default function AttendanceEditor({
       const isLeave = newStatus === "Paid Leave" || newStatus === "Birthday Leave" || (typeof newStatus === "string" && newStatus.toLowerCase().includes("leave"));
       const manualHours = newHoursWorked.trim() !== "" ? parseFloat(newHoursWorked) : NaN;
       const manualOt = newOtHours.trim() !== "" ? parseFloat(newOtHours) : NaN;
+      const isNightAssign = !isLeave && newStatus !== "Absent" && (newIsNightShift || isQualifyingNightShift(currentShiftStart, currentShiftEnd, timeInVal));
 
       await addDoc(collection(db, "attendance"), {
         employeeId: emp.id,
@@ -447,10 +487,12 @@ export default function AttendanceEditor({
         hoursWorked: !isNaN(manualHours) ? manualHours : (isLeave ? (newStatus === "Absent Notice" ? 0 : 8) : math.hoursWorked),
         otHours: !isNaN(manualOt) ? manualOt : (isLeave ? 0 : math.otHours),
         lateMinutes: isLeave ? 0 : math.lateMinutes,
+        earlyInApproved: newEarlyInApproved,
         isLateExcused: isLeave ? true : false,
         shiftStart: currentShiftStart,
         shiftEnd: currentShiftEnd,
-        requiredHours: currentRequiredHours
+        requiredHours: currentRequiredHours,
+        isNightShiftAssignment: isNightAssign
       });
 
       try {
@@ -483,10 +525,19 @@ export default function AttendanceEditor({
     setIsSavingEdit(true);
     try {
       const emp = employees.find(e => (log.employeeId && e.id === log.employeeId) || (log.employeeNumber && e.employeeNumber === log.employeeNumber));
+      const cleanEmpSched = emp ? getEmployeeSchedule(emp, { workHourStart, workHourEnd }, log.date) : null;
       const schedTimes = getScheduleTimesForLog(log, emp, { workHourStart, workHourEnd });
-      const currentShiftStart = schedTimes.shiftStart;
-      const currentShiftEnd = schedTimes.shiftEnd;
-      const currentRequiredHours = log.requiredHours || (emp ? getEmployeeSchedule(emp, { workHourStart, workHourEnd }, log.date).requiredHours : 8);
+      const currentShiftStart = editIsNightShift
+        ? (isQualifyingNightShift(log.shiftStart, log.shiftEnd) ? log.shiftStart! : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourStart : "22:00"))
+        : (emp && getEmployeeShiftGroup(emp, { workHourStart, workHourEnd }) === "morning" && cleanEmpSched
+            ? cleanEmpSched.workHourStart
+            : schedTimes.shiftStart);
+      const currentShiftEnd = editIsNightShift
+        ? (isQualifyingNightShift(log.shiftStart, log.shiftEnd) ? log.shiftEnd! : (isQualifyingNightShift(workHourStart, workHourEnd) ? workHourEnd : "07:00"))
+        : (emp && getEmployeeShiftGroup(emp, { workHourStart, workHourEnd }) === "morning" && cleanEmpSched
+            ? cleanEmpSched.workHourEnd
+            : schedTimes.shiftEnd);
+      const currentRequiredHours = log.requiredHours || (cleanEmpSched ? cleanEmpSched.requiredHours : 8);
 
       const timeInVal = formatTimeForDB(editTimeIn);
       const breakStartVal = formatTimeForDB(editBreakStart);
@@ -541,6 +592,8 @@ export default function AttendanceEditor({
         shiftStart: currentShiftStart,
         shiftEnd: currentShiftEnd,
         requiredHours: currentRequiredHours,
+        isNightShiftAssignment: !isLeave && editStatus !== "Absent" && editIsNightShift,
+        ...(editIsNightShift ? {} : { companyNightShiftHours: 0, statutoryNightDiffHours: 0 }),
         updatedAt: Date.now()
       };
 
@@ -1073,6 +1126,19 @@ export default function AttendanceEditor({
                                 <div>
                                   <p className="font-bold text-zinc-900 dark:text-[#CDD6F4]">{log.employeeName}</p>
                                   <p className="text-[10px] text-sky-600 dark:text-sky-400/60 font-mono mt-0.5">{log.employeeNumber} • {log.date}</p>
+                                  {(() => {
+                                    const rowEmp = employees.find(e => (log.employeeId && e.id === log.employeeId) || (log.employeeNumber && e.employeeNumber === log.employeeNumber));
+                                    const isRowMorning = rowEmp ? getEmployeeShiftGroup(rowEmp, { workHourStart, workHourEnd }) === "morning" : false;
+                                    const sentNight = isLogSentToNightShift(log, rowEmp, { workHourStart, workHourEnd });
+                                    if (isRowMorning && sentNight) {
+                                      return (
+                                        <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30 text-[9px] font-mono font-bold">
+                                          <Moon className="w-2.5 h-2.5" /> Sent to Night Shift (+10% NSD)
+                                        </span>
+                                      );
+                                    }
+                                    return null;
+                                  })()}
                                 </div>
                               </td>
 
@@ -1149,6 +1215,19 @@ export default function AttendanceEditor({
                                             className="rounded border-zinc-350 dark:border-zinc-700 text-indigo-500 focus:ring-indigo-500 w-3.5 h-3.5 cursor-pointer"
                                           />
                                           <span className="text-[9px] font-sans font-bold text-zinc-500 dark:text-zinc-400">Consideration (Excused)</span>
+                                        </label>
+                                        <label className="flex items-center gap-1.5 cursor-pointer select-none" title="Check if this employee was sent to Night Shift for this log (pays 10% Night Diff)">
+                                          <input
+                                            type="checkbox"
+                                            checked={editIsNightShift}
+                                            onChange={(e) => {
+                                              const nextNight = e.target.checked;
+                                              setEditIsNightShift(nextNight);
+                                              handleAutoRecompute(editTimeIn, editTimeOut, editBreakStart, editBreakEnd, "edit", editEarlyInApproved, editLateExcused, nextNight);
+                                            }}
+                                            className="rounded border-zinc-350 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 cursor-pointer"
+                                          />
+                                          <span className="text-[9px] font-sans font-bold text-indigo-600 dark:text-indigo-400">Sent to Night Shift (+NSD)</span>
                                         </label>
                                       </div>
                                     )}
@@ -1445,10 +1524,11 @@ export default function AttendanceEditor({
 
                   {selectedNewEmployee && (() => {
                     const sched = getEmployeeSchedule(selectedNewEmployee, { workHourStart, workHourEnd });
+                    const shiftSummary = getEmployeeShiftSummaryLabel(selectedNewEmployee, { workHourStart, workHourEnd });
                     return (
                       <div className="mt-1.5 flex items-center gap-2 text-[11px] font-mono px-3 py-1.5 bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/20 rounded-lg text-blue-600 dark:text-blue-400">
                         <Clock className="w-3.5 h-3.5 shrink-0" />
-                        <span>Assigned Shift: <strong>{sched.label}</strong> ({sched.requiredHours}h{sched.isCustom ? " • Custom" : " • Standard"})</span>
+                        <span>Assigned Shift: <strong>{shiftSummary.title} · {shiftSummary.timeRange}</strong> ({sched.requiredHours}h)</span>
                       </div>
                     );
                   })()}
@@ -1495,6 +1575,8 @@ export default function AttendanceEditor({
                           .map(emp => {
                             const isSelected = emp.id === newEmployeeId;
                             const empSched = getEmployeeSchedule(emp, { workHourStart, workHourEnd });
+                            const empBizDate = getBusinessDateForEmployee(emp, { workHourStart, workHourEnd });
+                            const dynBreak = getDefaultBreakWindow(empSched.workHourStart, empSched.workHourEnd);
                             return (
                               <button
                                 key={emp.id}
@@ -1504,9 +1586,14 @@ export default function AttendanceEditor({
                                   setEmployeeFilterText("");
                                   setIsEmployeeDropdownOpen(false);
                                   setAddError("");
+                                  setNewDate(empBizDate);
                                   setNewTimeIn(empSched.workHourStart);
                                   setNewTimeOut(empSched.workHourEnd);
-                                  handleAutoRecompute(empSched.workHourStart, empSched.workHourEnd, newBreakStart, newBreakEnd, "add");
+                                  setNewBreakStart(dynBreak.breakStart);
+                                  setNewBreakEnd(dynBreak.breakEnd);
+                                  const isNightDef = isQualifyingNightShift(empSched.workHourStart, empSched.workHourEnd);
+                                  setNewIsNightShift(isNightDef);
+                                  handleAutoRecompute(empSched.workHourStart, empSched.workHourEnd, dynBreak.breakStart, dynBreak.breakEnd, "add", undefined, undefined, isNightDef);
                                 }}
                                 className={`w-full text-left text-xs px-3 py-2.5 rounded-lg flex items-center justify-between transition-all cursor-pointer ${
                                   isSelected 
@@ -1635,6 +1722,44 @@ export default function AttendanceEditor({
                   />
                 </div>
               </div>
+
+              {newStatus !== "Absent" && selectedNewEmployee && (
+                <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/25 cursor-pointer select-none">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={newIsNightShift}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setNewIsNightShift(checked);
+                        if (checked) {
+                          const nStart = isQualifyingNightShift(workHourStart, workHourEnd) ? workHourStart : "22:00";
+                          const nEnd = isQualifyingNightShift(workHourStart, workHourEnd) ? workHourEnd : "07:00";
+                          const nb = getDefaultBreakWindow(nStart, nEnd);
+                          setNewTimeIn(nStart);
+                          setNewTimeOut(nEnd);
+                          setNewBreakStart(nb.breakStart);
+                          setNewBreakEnd(nb.breakEnd);
+                          handleAutoRecompute(nStart, nEnd, nb.breakStart, nb.breakEnd, "add", undefined, undefined, true);
+                        } else {
+                          const s = getEmployeeSchedule(selectedNewEmployee, { workHourStart, workHourEnd }, newDate);
+                          const mb = getDefaultBreakWindow(s.workHourStart, s.workHourEnd);
+                          setNewTimeIn(s.workHourStart);
+                          setNewTimeOut(s.workHourEnd);
+                          setNewBreakStart(mb.breakStart);
+                          setNewBreakEnd(mb.breakEnd);
+                          handleAutoRecompute(s.workHourStart, s.workHourEnd, mb.breakStart, mb.breakEnd, "add", undefined, undefined, false);
+                        }
+                      }}
+                      className="rounded border-zinc-350 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 cursor-pointer"
+                    />
+                    <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                      <Moon className="w-3.5 h-3.5" />
+                      Sent to Night Shift on this date (Pays 10% Night Diff)
+                    </span>
+                  </div>
+                </label>
+              )}
 
               {/* Break schedule details */}
               <div className="grid grid-cols-2 gap-3.5 border-t border-dashed border-zinc-200 dark:border-white/5 pt-3">

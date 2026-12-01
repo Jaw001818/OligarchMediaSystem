@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { db, handleFirestoreError, OperationType, collection, addDoc, doc, updateDoc, deleteDoc, query, where, getDocs, setDoc } from "../firebase";
-import { Employee, WeeklySchedule, DaySchedule, DayOfWeek, ScheduleOverride, Attendance, SalaryRateRecord } from "../types";
-import { formatTo12Hour, getEmployeeSchedule, getBusinessDate, DAYS_OF_WEEK, createDefaultWeeklySchedule, calculateAttendanceHours, getBirthdayWeekInfo, calculateSalaryIncrease, getEmployeeRateForDate, computeTrainingEndDate, getTrainingProgress, isEmployeeInTraining } from "../utils";
+import { Employee, WeeklySchedule, DaySchedule, DayOfWeek, ScheduleOverride, Attendance, SalaryRateRecord, TraineePayoutOption, ShiftGroup } from "../types";
+import { formatTo12Hour, getEmployeeSchedule, getBusinessDate, DAYS_OF_WEEK, createDefaultWeeklySchedule, createMorningWeeklySchedule, createEveningWeeklySchedule, getEmployeeShiftGroup, getEmployeeShiftSummaryLabel, isMorningShift, isOvernightShift, isQualifyingNightShift, cleanMorningWeeklySchedule, hasLeftoverNightShiftSchedule, getSafeMorningShiftDefaults, calculateAttendanceHours, getBirthdayWeekInfo, calculateSalaryIncrease, getEmployeeRateForDate, computeTrainingEndDate, getTrainingProgress, isEmployeeInTraining, parseScheduleTimeToMinutes } from "../utils";
 import { OFFICIAL_JOEMARIE_PANGAN } from "@/officialStaffBackup";
 import { 
   Plus, 
@@ -65,6 +65,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
   const [trainingStartDate, setTrainingStartDate] = useState(() => getBusinessDate());
   const [trainingEndDate, setTrainingEndDate] = useState(() => computeTrainingEndDate(getBusinessDate(), 1));
   const [trainingExtensionReason, setTrainingExtensionReason] = useState("");
+  const [traineePayoutOption, setTraineePayoutOption] = useState<TraineePayoutOption>("half");
+  const [traineeAdvancedAmount, setTraineeAdvancedAmount] = useState<number>(0);
+  const [traineeAdvanceNote, setTraineeAdvanceNote] = useState("");
   const [dateHired, setDateHired] = useState("");
   const [birthday, setBirthday] = useState("");
   const [quickBdayEmp, setQuickBdayEmp] = useState<Employee | null>(null);
@@ -100,10 +103,13 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
   const [newRateCutoffName, setNewRateCutoffName] = useState("");
   const [newRateReason, setNewRateReason] = useState("Designated Cutoff Salary Adjustment");
 
-  // Individual Work Schedule states
+  // Individual Work Schedule & Shift Group states
+  const [shiftGroup, setShiftGroup] = useState<ShiftGroup>("evening");
+  const [workingDaysPerMonth, setWorkingDaysPerMonth] = useState<number>(22);
+  const [respectExplicitHours, setRespectExplicitHours] = useState<boolean>(true);
   const [scheduleType, setScheduleType] = useState<"default" | "custom" | "weekly">("weekly");
-  const [workHourStart, setWorkHourStart] = useState("21:00");
-  const [workHourEnd, setWorkHourEnd] = useState("06:00");
+  const [workHourStart, setWorkHourStart] = useState("22:00");
+  const [workHourEnd, setWorkHourEnd] = useState("07:00");
   const [requiredHours, setRequiredHours] = useState(8);
   const [scheduleNotes, setScheduleNotes] = useState("");
   const [weeklySchedule, setWeeklySchedule] = useState<WeeklySchedule>(createDefaultWeeklySchedule());
@@ -176,8 +182,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
     });
   };
 
-  // Auto calculated Daily Rate helper (Monthly salary / 20 assuming standard working days)
-  const calculatedDailyRate = salary > 0 ? parseFloat((salary / 20).toFixed(2)) : 0;
+  // Auto calculated Daily Rate helper (Monthly salary / workingDaysPerMonth: 20/22 Mon-Fri Morning vs 26/22 Mon-Sat Evening)
+  const effectiveDivisor = workingDaysPerMonth > 0 ? workingDaysPerMonth : (shiftGroup === "morning" ? 20 : 22);
+  const calculatedDailyRate = salary > 0 ? parseFloat((salary / effectiveDivisor).toFixed(2)) : 0;
 
   const handleAddSalaryTransition = (isOldYear2025 = false) => {
     const targetDate = isOldYear2025 ? "2025-01-01" : newRateEffectiveDate;
@@ -269,6 +276,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
     setTrainingStartDate(todayStr);
     setTrainingEndDate(computeTrainingEndDate(todayStr, 1));
     setTrainingExtensionReason("");
+    setTraineePayoutOption("half");
+    setTraineeAdvancedAmount(0);
+    setTraineeAdvanceNote("");
     setDateHired(todayStr);
     setBirthday("1995-01-01");
     setSalary(presetAsTrainee ? 0 : 18000);
@@ -278,10 +288,17 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
     setStatus("Active");
     setIsAdmin(false);
     setPin("1234");
+    const defStart = settings?.workHourStart || "22:00";
+    const defEnd = settings?.workHourEnd || "07:00";
+    const defGroup: ShiftGroup = isMorningShift(defStart, defEnd) ? "morning" : "evening";
+    const defDivisor = defGroup === "morning" ? (settings?.morningDefaultDivisor || 20) : (settings?.eveningDefaultDivisor || 22);
+    setShiftGroup(defGroup);
+    setWorkingDaysPerMonth(defDivisor);
+    setRespectExplicitHours(true);
     setScheduleType("weekly");
-    setWeeklySchedule(createDefaultWeeklySchedule(settings?.workHourStart || "21:00", settings?.workHourEnd || "06:00", 8, 60));
-    setWorkHourStart(settings?.workHourStart || "21:00");
-    setWorkHourEnd(settings?.workHourEnd || "06:00");
+    setWeeklySchedule(createDefaultWeeklySchedule(defStart, defEnd, 8, 60));
+    setWorkHourStart(defStart);
+    setWorkHourEnd(defEnd);
     setRequiredHours(8);
     setScheduleNotes("");
     setSalaryHistory([]);
@@ -404,6 +421,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
     setTrainingStartDate(tStart);
     setTrainingEndDate(emp.trainingEndDate || computeTrainingEndDate(tStart, tMonths));
     setTrainingExtensionReason(emp.trainingExtensionReason || "");
+    setTraineePayoutOption(emp.traineePayoutOption || "half");
+    setTraineeAdvancedAmount(emp.traineeAdvancedAmount || 0);
+    setTraineeAdvanceNote(emp.traineeAdvanceNote || "");
     setDateHired(emp.dateHired);
     setBirthday(emp.birthday);
     setSalary(isTrainee ? 0 : emp.salary);
@@ -422,25 +442,53 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
     setNewRateReason("Designated Cutoff Salary Adjustment");
 
     // Initialize individual work schedule
+    const resolvedGroup = getEmployeeShiftGroup(emp, settings);
+    setShiftGroup(resolvedGroup);
+    const resolvedDivisor = emp.workingDaysPerMonth && emp.workingDaysPerMonth > 0
+      ? emp.workingDaysPerMonth
+      : resolvedGroup === "morning"
+      ? (settings?.morningDefaultDivisor || 20)
+      : (emp.dailyRate && emp.salary ? Math.max(15, Math.min(31, Math.round(emp.salary / emp.dailyRate))) : 20);
+    setWorkingDaysPerMonth(resolvedDivisor);
+    setRespectExplicitHours(emp.respectExplicitHours ?? true);
+
+    const safeMorning = getSafeMorningShiftDefaults(settings);
     const hasWeekly = !!emp.weeklySchedule && Object.keys(emp.weeklySchedule).length > 0;
-    const isCustom = emp.scheduleType === "custom" || (!!emp.workHourStart && !!emp.workHourEnd && (emp.workHourStart !== (settings?.workHourStart || "21:00") || emp.workHourEnd !== (settings?.workHourEnd || "06:00")));
-    
+    const rawStart = emp.workHourStart || (resolvedGroup === "morning" ? safeMorning.start : (settings?.workHourStart || "21:00"));
+    const rawEnd = emp.workHourEnd || (resolvedGroup === "morning" ? safeMorning.end : (settings?.workHourEnd || "06:00"));
+    const resolvedStart = resolvedGroup === "morning" && isOvernightShift(rawStart, rawEnd) ? safeMorning.start : rawStart;
+    const resolvedEnd = resolvedGroup === "morning" && isOvernightShift(rawStart, rawEnd) ? safeMorning.end : rawEnd;
+    const isCustom = emp.scheduleType === "custom" || (!!emp.workHourStart && !!emp.workHourEnd && (resolvedStart !== (settings?.workHourStart || "21:00") || resolvedEnd !== (settings?.workHourEnd || "06:00")));
+
     if (hasWeekly) {
       setScheduleType("weekly");
-      setWeeklySchedule({
-        ...createDefaultWeeklySchedule(emp.workHourStart || settings?.workHourStart || "21:00", emp.workHourEnd || settings?.workHourEnd || "06:00", emp.requiredHours || 8),
+      const mergedWeekly = {
+        ...createDefaultWeeklySchedule(resolvedStart, resolvedEnd, emp.requiredHours || 8),
         ...emp.weeklySchedule
-      });
+      };
+      setWeeklySchedule(
+        resolvedGroup === "morning"
+          ? cleanMorningWeeklySchedule(mergedWeekly, resolvedStart, resolvedEnd, emp.requiredHours || 8, 60, settings)
+          : mergedWeekly
+      );
     } else if (isCustom) {
       setScheduleType("custom");
-      setWeeklySchedule(createDefaultWeeklySchedule(emp.workHourStart || "21:00", emp.workHourEnd || "06:00", emp.requiredHours || 8));
+      setWeeklySchedule(
+        resolvedGroup === "morning"
+          ? createMorningWeeklySchedule(resolvedStart, resolvedEnd, "Morning Shift (Mon–Fri)", emp.requiredHours || 8, 60)
+          : createDefaultWeeklySchedule(resolvedStart, resolvedEnd, emp.requiredHours || 8)
+      );
     } else {
       setScheduleType(emp.scheduleType || "weekly");
-      setWeeklySchedule(createDefaultWeeklySchedule(settings?.workHourStart || "21:00", settings?.workHourEnd || "06:00", 8));
+      setWeeklySchedule(
+        resolvedGroup === "morning"
+          ? createMorningWeeklySchedule(safeMorning.start, safeMorning.end, "Morning Shift (Mon–Fri)", 8, 60)
+          : createDefaultWeeklySchedule(settings?.workHourStart || "21:00", settings?.workHourEnd || "06:00", 8)
+      );
     }
 
-    setWorkHourStart(emp.workHourStart || settings?.workHourStart || "21:00");
-    setWorkHourEnd(emp.workHourEnd || settings?.workHourEnd || "06:00");
+    setWorkHourStart(resolvedStart);
+    setWorkHourEnd(resolvedEnd);
     setRequiredHours(emp.requiredHours || 8);
     setScheduleNotes(emp.scheduleNotes || "");
 
@@ -473,8 +521,70 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
     }
   };
 
-  const applyPresetToWeekly = (type: "example" | "standardNight" | "dstNight" | "standardDay" | "copyMonday") => {
-    if (type === "example") {
+  const applyPresetToWeekly = (
+    type: "morning6to3" | "morning9to6" | "morning8to5" | "dstNight" | "standardNight" | "example" | "copyMonday"
+  ) => {
+    if (type === "morning6to3") {
+      setShiftGroup("morning");
+      setScheduleType("weekly");
+      setRespectExplicitHours(true);
+      setWeeklySchedule(createMorningWeeklySchedule("06:00", "15:00", "Morning Shift (6AM–3PM · Mon–Fri)", 8, 60));
+      setWorkHourStart("06:00");
+      setWorkHourEnd("15:00");
+      setScheduleNotes("Morning Shift (6AM–3PM · Mon–Fri)");
+      if (workingDaysPerMonth === 26) {
+        setWorkingDaysPerMonth(20);
+        if (salary > 0) setOtRate(parseFloat(((salary / 20) / 8).toFixed(2)));
+      }
+      triggerToast("Applied Morning Shift: Mon–Fri 6:00 AM – 3:00 PM (Night shift removed)");
+    } else if (type === "morning9to6") {
+      setShiftGroup("morning");
+      setScheduleType("weekly");
+      setRespectExplicitHours(true);
+      setWeeklySchedule(createMorningWeeklySchedule("09:00", "18:00", "Morning Shift (9AM–6PM · Mon–Fri)", 8, 60));
+      setWorkHourStart("09:00");
+      setWorkHourEnd("18:00");
+      setScheduleNotes("Morning Shift (9AM–6PM · Mon–Fri)");
+      if (workingDaysPerMonth === 26) {
+        setWorkingDaysPerMonth(20);
+        if (salary > 0) setOtRate(parseFloat(((salary / 20) / 8).toFixed(2)));
+      }
+      triggerToast("Applied Morning Shift: Mon–Fri 9:00 AM – 6:00 PM (Night shift removed)");
+    } else if (type === "morning8to5") {
+      setShiftGroup("morning");
+      setScheduleType("weekly");
+      setRespectExplicitHours(true);
+      setWeeklySchedule(createMorningWeeklySchedule("08:00", "17:00", "Morning Shift (8AM–5PM · Mon–Fri)", 8, 60));
+      setWorkHourStart("08:00");
+      setWorkHourEnd("17:00");
+      setScheduleNotes("Morning Shift (8AM–5PM · Mon–Fri)");
+      if (workingDaysPerMonth === 26) {
+        setWorkingDaysPerMonth(20);
+        if (salary > 0) setOtRate(parseFloat(((salary / 20) / 8).toFixed(2)));
+      }
+      triggerToast("Applied Morning Shift: Mon–Fri 8:00 AM – 5:00 PM (Night shift removed)");
+    } else if (type === "dstNight") {
+      setShiftGroup("evening");
+      setScheduleType("weekly");
+      setRespectExplicitHours(true);
+      setWeeklySchedule(createEveningWeeklySchedule("22:00", "07:00", "Evening DST Shift (10PM–7AM · Mon–Sat)", 8, 60));
+      setWorkHourStart("22:00");
+      setWorkHourEnd("07:00");
+      setScheduleNotes("Evening DST Shift (10PM–7AM · Mon–Sat)");
+      triggerToast("Applied Evening DST Shift: Mon–Sat 10:00 PM – 7:00 AM (Break 3AM), Sun Off");
+    } else if (type === "standardNight") {
+      setShiftGroup("evening");
+      setScheduleType("weekly");
+      setRespectExplicitHours(true);
+      setWeeklySchedule(createEveningWeeklySchedule("21:00", "06:00", "Evening Shift (9PM–6AM · Mon–Sat)", 8, 60));
+      setWorkHourStart("21:00");
+      setWorkHourEnd("06:00");
+      setScheduleNotes("Evening Shift (9PM–6AM · Mon–Sat)");
+      triggerToast("Applied Evening Shift: Mon–Sat 9:00 PM – 6:00 AM (Break 2AM), Sun Off");
+    } else if (type === "example") {
+      setShiftGroup("evening");
+      setScheduleType("weekly");
+      setRespectExplicitHours(true);
       setWeeklySchedule({
         monday: { day: "monday", workHourStart: "23:00", workHourEnd: "08:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Night Shift (11PM–8AM)" },
         tuesday: { day: "tuesday", workHourStart: "23:00", workHourEnd: "08:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Night Shift (11PM–8AM)" },
@@ -484,44 +594,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
         saturday: { day: "saturday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Night Shift (9PM–6AM)" },
         sunday: { day: "sunday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: true, notes: "Rest Day" },
       });
-      triggerToast("Applied Example Schedule: Mon-Tue 11PM–8AM, Wed-Sat 9PM–6AM, Sun Off");
-    } else if (type === "dstNight") {
-      setWeeklySchedule({
-        monday: { day: "monday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "DST Shift (10PM–7AM, Break 3AM)" },
-        tuesday: { day: "tuesday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "DST Shift (10PM–7AM, Break 3AM)" },
-        wednesday: { day: "wednesday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "DST Shift (10PM–7AM, Break 3AM)" },
-        thursday: { day: "thursday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "DST Shift (10PM–7AM, Break 3AM)" },
-        friday: { day: "friday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "DST Shift (10PM–7AM, Break 3AM)" },
-        saturday: { day: "saturday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "DST Shift (10PM–7AM, Break 3AM)" },
-        sunday: { day: "sunday", workHourStart: "22:00", workHourEnd: "07:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: true, notes: "Rest Day" },
-      });
-      setWorkHourStart("22:00");
-      setWorkHourEnd("07:00");
-      triggerToast("Applied DST Shift: Mon-Sat 10PM–7AM (Break 3AM), Sun Off");
-    } else if (type === "standardNight") {
-      setWeeklySchedule({
-        monday: { day: "monday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Regular Night Shift" },
-        tuesday: { day: "tuesday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Regular Night Shift" },
-        wednesday: { day: "wednesday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Regular Night Shift" },
-        thursday: { day: "thursday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Regular Night Shift" },
-        friday: { day: "friday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Regular Night Shift" },
-        saturday: { day: "saturday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Regular Night Shift" },
-        sunday: { day: "sunday", workHourStart: "21:00", workHourEnd: "06:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: true, notes: "Rest Day" },
-      });
-      setWorkHourStart("21:00");
-      setWorkHourEnd("06:00");
-      triggerToast("Applied Standard Night Shift: Mon-Sat 9PM–6AM, Sun Off");
-    } else if (type === "standardDay") {
-      setWeeklySchedule({
-        monday: { day: "monday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Day Shift" },
-        tuesday: { day: "tuesday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Day Shift" },
-        wednesday: { day: "wednesday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Day Shift" },
-        thursday: { day: "thursday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Day Shift" },
-        friday: { day: "friday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: false, notes: "Day Shift" },
-        saturday: { day: "saturday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: true, notes: "Rest Day" },
-        sunday: { day: "sunday", workHourStart: "08:00", workHourEnd: "17:00", breakDurationMinutes: 60, requiredHours: 8, isRestDay: true, notes: "Rest Day" },
-      });
-      triggerToast("Applied Standard Day Shift: Mon-Fri 8AM–5PM, Sat-Sun Off");
+      triggerToast("Applied Mixed Evening Schedule: Mon-Tue 11PM–8AM, Wed-Sat 9PM–6AM, Sun Off");
     } else if (type === "copyMonday") {
       const mon = weeklySchedule.monday;
       setWeeklySchedule(prev => ({
@@ -530,9 +603,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
         wednesday: { ...prev.wednesday, workHourStart: mon.workHourStart, workHourEnd: mon.workHourEnd, breakDurationMinutes: mon.breakDurationMinutes, requiredHours: mon.requiredHours, isRestDay: mon.isRestDay, notes: mon.notes },
         thursday: { ...prev.thursday, workHourStart: mon.workHourStart, workHourEnd: mon.workHourEnd, breakDurationMinutes: mon.breakDurationMinutes, requiredHours: mon.requiredHours, isRestDay: mon.isRestDay, notes: mon.notes },
         friday: { ...prev.friday, workHourStart: mon.workHourStart, workHourEnd: mon.workHourEnd, breakDurationMinutes: mon.breakDurationMinutes, requiredHours: mon.requiredHours, isRestDay: mon.isRestDay, notes: mon.notes },
-        saturday: { ...prev.saturday, workHourStart: mon.workHourStart, workHourEnd: mon.workHourEnd, breakDurationMinutes: mon.breakDurationMinutes, requiredHours: mon.requiredHours, isRestDay: mon.isRestDay, notes: mon.notes },
+        saturday: { ...prev.saturday, workHourStart: mon.workHourStart, workHourEnd: mon.workHourEnd, breakDurationMinutes: mon.breakDurationMinutes, requiredHours: mon.requiredHours, isRestDay: shiftGroup === "morning" ? true : mon.isRestDay, notes: shiftGroup === "morning" ? "Rest Day" : mon.notes },
       }));
-      triggerToast("Copied Monday schedule to Tuesday through Saturday!");
+      triggerToast(shiftGroup === "morning" ? "Copied Monday schedule to Tue–Fri (Sat–Sun Off)!" : "Copied Monday schedule to Tuesday through Saturday!");
     }
   };
 
@@ -616,6 +689,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
               lateMinutes: math.lateMinutes,
               hoursWorked: math.hoursWorked,
               otHours: math.otHours,
+              isNightShiftAssignment: !overrideIsRestDay && isQualifyingNightShift(overrideStart, overrideEnd)
             };
             if (att.status === "Late" || att.status === "Present") {
               updates.status = math.lateMinutes > 0 ? "Late" : "Present";
@@ -713,6 +787,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
               lateMinutes: math.lateMinutes,
               hoursWorked: math.hoursWorked,
               otHours: math.otHours,
+              isNightShiftAssignment: !normalSched.isRestDay && isQualifyingNightShift(normalSched.workHourStart, normalSched.workHourEnd)
             };
             if (att.status === "Late" || att.status === "Present") {
               updates.status = math.lateMinutes > 0 ? "Late" : "Present";
@@ -881,8 +956,58 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
 
     const effectiveTrainingStart = trainingStartDate || dateHired || getBusinessDate();
     const effectiveTrainingMonths: 1 | 2 = trainingMonths === 2 ? 2 : 1;
-    const effectiveTrainingEnd = computeTrainingEndDate(effectiveTrainingStart, effectiveTrainingMonths);
+    const effectiveTrainingEnd =
+      trainingEndDate && /^\d{4}-\d{2}-\d{2}$/.test(trainingEndDate)
+        ? trainingEndDate
+        : computeTrainingEndDate(effectiveTrainingStart, effectiveTrainingMonths, "workdays");
     const traineeFixedAllowance = (parseFloat(allowance.toString()) || 0) > 0 ? parseFloat(allowance.toString()) : 5000;
+
+    const safeMorning = getSafeMorningShiftDefaults(settings);
+    const resolvedFinalGroup: ShiftGroup =
+      scheduleType === "custom" && isMorningShift(workHourStart, workHourEnd)
+        ? "morning"
+        : shiftGroup;
+
+    let finalWeeklySchedule = scheduleType === "weekly" ? weeklySchedule : (editEmployee?.weeklySchedule || weeklySchedule);
+    let finalWorkHourStart =
+      scheduleType === "weekly"
+        ? (weeklySchedule.monday?.workHourStart || workHourStart || "22:00")
+        : scheduleType === "custom"
+        ? (workHourStart || "22:00")
+        : (resolvedFinalGroup === "morning" ? safeMorning.start : (settings?.workHourStart || "22:00"));
+    let finalWorkHourEnd =
+      scheduleType === "weekly"
+        ? (weeklySchedule.monday?.workHourEnd || workHourEnd || "07:00")
+        : scheduleType === "custom"
+        ? (workHourEnd || "07:00")
+        : (resolvedFinalGroup === "morning" ? safeMorning.end : (settings?.workHourEnd || "07:00"));
+    const finalRequiredHours =
+      scheduleType === "weekly"
+        ? (weeklySchedule.monday?.requiredHours || 8)
+        : (parseFloat(requiredHours.toString()) || 8);
+
+    // Strip any leftover night shift entries if the employee belongs to Morning Shift
+    if (resolvedFinalGroup === "morning") {
+      if (isOvernightShift(finalWorkHourStart, finalWorkHourEnd) || !isMorningShift(finalWorkHourStart, finalWorkHourEnd)) {
+        finalWorkHourStart = safeMorning.start;
+        finalWorkHourEnd = safeMorning.end;
+      }
+      finalWeeklySchedule = cleanMorningWeeklySchedule(
+        finalWeeklySchedule,
+        finalWorkHourStart,
+        finalWorkHourEnd,
+        finalRequiredHours,
+        60,
+        settings
+      );
+    }
+
+    const todayBizStr = getBusinessDate();
+    const shouldClearNightOverride =
+      resolvedFinalGroup === "morning" &&
+      editEmployee?.scheduleOverride &&
+      isOvernightShift(editEmployee.scheduleOverride.workHourStart, editEmployee.scheduleOverride.workHourEnd) &&
+      (editEmployee.shiftGroup !== "morning" || !editEmployee.scheduleOverride.date || editEmployee.scheduleOverride.date < todayBizStr);
 
     setSaving(true);
     const payload: any = {
@@ -902,6 +1027,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
       trainingEndDate: isTrainingMode ? effectiveTrainingEnd : (editEmployee?.trainingEndDate || null),
       trainingExtended: isTrainingMode ? effectiveTrainingMonths === 2 : (editEmployee?.trainingExtended || false),
       trainingExtensionReason: isTrainingMode && effectiveTrainingMonths === 2 ? trainingExtensionReason.trim() : (editEmployee?.trainingExtensionReason || ""),
+      traineePayoutOption: isTrainingMode ? traineePayoutOption : (editEmployee?.traineePayoutOption || null),
+      traineeAdvancedAmount: isTrainingMode && traineePayoutOption === "advanced" ? (parseFloat(String(traineeAdvancedAmount)) || 0) : 0,
+      traineeAdvanceNote: isTrainingMode && traineePayoutOption === "advanced" ? traineeAdvanceNote.trim() : "",
       dateHired,
       birthday,
       salary: isTrainingMode ? 0 : (parseFloat(salary.toString()) || 0),
@@ -913,13 +1041,17 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
       status,
       isAdmin: isSuperAdmin ? isAdmin : (editEmployee?.isAdmin || false),
       pin: isSuperAdmin ? (trimmedPin || "1234") : (editEmployee?.pin || "1234"),
-      // Individual Work Schedule
+      // Individual Work Schedule & Shift Group
+      shiftGroup: resolvedFinalGroup,
+      workingDaysPerMonth: effectiveDivisor,
+      respectExplicitHours,
       scheduleType,
-      weeklySchedule: scheduleType === "weekly" ? weeklySchedule : (editEmployee?.weeklySchedule || weeklySchedule),
-      workHourStart: scheduleType === "weekly" ? (weeklySchedule.monday?.workHourStart || "21:00") : (scheduleType === "custom" ? (workHourStart || "21:00") : (settings?.workHourStart || "21:00")),
-      workHourEnd: scheduleType === "weekly" ? (weeklySchedule.monday?.workHourEnd || "06:00") : (scheduleType === "custom" ? (workHourEnd || "06:00") : (settings?.workHourEnd || "06:00")),
-      requiredHours: scheduleType === "weekly" ? (weeklySchedule.monday?.requiredHours || 8) : (parseFloat(requiredHours.toString()) || 8),
-      scheduleNotes: scheduleType === "weekly" ? "Weekly Work Schedule" : (scheduleType === "custom" ? scheduleNotes.trim() : ""),
+      weeklySchedule: finalWeeklySchedule,
+      workHourStart: finalWorkHourStart,
+      workHourEnd: finalWorkHourEnd,
+      requiredHours: finalRequiredHours,
+      scheduleNotes: scheduleNotes.trim() || (resolvedFinalGroup === "morning" ? "Morning Shift (Mon–Fri)" : "Evening Shift (Mon–Sat)"),
+      ...(shouldClearNightOverride ? { scheduleOverride: null } : {}),
       updatedAt: Date.now()
     };
 
@@ -1238,6 +1370,115 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
   const activeTraineeCount = employees.filter((e) => isEmployeeInTraining(e) && e.status === "Active").length;
   const uniqueDepts = Array.from(new Set(employees.map(e => e.department)));
 
+  const morningStaffWithNightLeak = employees.filter((e) =>
+    hasLeftoverNightShiftSchedule(e, settings, getBusinessDate())
+  );
+
+  const [isCleaningMorningShifts, setIsCleaningMorningShifts] = useState(false);
+
+  const handleCleanMorningStaffNightShifts = async () => {
+    if (morningStaffWithNightLeak.length === 0) return;
+    setIsCleaningMorningShifts(true);
+    try {
+      const safeMorning = getSafeMorningShiftDefaults(settings);
+      const affectedIds = new Set<string>();
+      const affectedNums = new Set<string>();
+
+      for (const emp of morningStaffWithNightLeak) {
+        if (!emp.id) continue;
+        affectedIds.add(emp.id);
+        if (emp.employeeNumber) affectedNums.add(emp.employeeNumber);
+
+        const targetStart =
+          emp.workHourStart && emp.workHourEnd && isMorningShift(emp.workHourStart, emp.workHourEnd)
+            ? emp.workHourStart
+            : safeMorning.start;
+        const targetEnd =
+          emp.workHourStart && emp.workHourEnd && isMorningShift(emp.workHourStart, emp.workHourEnd)
+            ? emp.workHourEnd
+            : safeMorning.end;
+
+        const cleanedWeekly = cleanMorningWeeklySchedule(
+          emp.weeklySchedule,
+          targetStart,
+          targetEnd,
+          emp.requiredHours || 8,
+          60,
+          settings
+        );
+
+        const updates: any = {
+          shiftGroup: "morning",
+          workHourStart: targetStart,
+          workHourEnd: targetEnd,
+          weeklySchedule: cleanedWeekly,
+          scheduleNotes: emp.scheduleNotes && !emp.scheduleNotes.toLowerCase().includes("evening")
+            ? emp.scheduleNotes
+            : `Morning Shift (${formatTo12Hour(targetStart)}–${formatTo12Hour(targetEnd)} · Mon–Fri)`,
+          updatedAt: Date.now()
+        };
+
+        if (emp.scheduleOverride && isOvernightShift(emp.scheduleOverride.workHourStart, emp.scheduleOverride.workHourEnd)) {
+          updates.scheduleOverride = null;
+        }
+
+        await updateDoc(doc(db, "employees", emp.id), updates);
+      }
+
+      // Also fix any attendance logs for these morning employees that falsely kept night shiftStart/shiftEnd on daytime punches
+      try {
+        const attSnap = await getDocs(collection(db, "attendance"));
+        for (const d of attSnap.docs) {
+          const log = d.data() as Attendance;
+          if (!affectedIds.has(log.employeeId) && !affectedNums.has(log.employeeNumber)) continue;
+          if (!log.shiftStart || !isOvernightShift(log.shiftStart, log.shiftEnd)) continue;
+          if (log.isNightShiftAssignment) continue;
+          const inM = parseScheduleTimeToMinutes(log.timeIn);
+          const outM = parseScheduleTimeToMinutes(log.timeOut);
+          const isDaytimePunch =
+            inM !== null && inM >= 4 * 60 && inM < 16 * 60 && (outM === null || (outM >= inM && outM < 22 * 60));
+          if (isDaytimePunch) {
+            const empObj = morningStaffWithNightLeak.find(
+              (e) => e.id === log.employeeId || e.employeeNumber === log.employeeNumber
+            );
+            const tStart =
+              empObj?.workHourStart && isMorningShift(empObj.workHourStart, empObj.workHourEnd)
+                ? empObj.workHourStart
+                : safeMorning.start;
+            const tEnd =
+              empObj?.workHourEnd && isMorningShift(empObj.workHourStart, empObj.workHourEnd)
+                ? empObj.workHourEnd
+                : safeMorning.end;
+            await updateDoc(doc(db, "attendance", d.id), {
+              shiftStart: tStart,
+              shiftEnd: tEnd,
+              companyNightShiftHours: 0,
+              statutoryNightDiffHours: 0,
+              isNightShiftAssignment: false
+            });
+          }
+        }
+      } catch (attErr) {
+        console.warn("Notice normalizing morning attendance logs:", attErr);
+      }
+
+      await addDoc(collection(db, "audit_logs"), {
+        user: "Admin",
+        action: "Cleaned Night Shift from Morning Employees",
+        details: `Removed leftover night shift schedules from ${morningStaffWithNightLeak.length} Morning Shift employee(s).`,
+        timestamp: new Date().toISOString()
+      });
+
+      triggerToast(`Removed leftover Night Shift from ${morningStaffWithNightLeak.length} Morning Shift employee(s)!`);
+      onRefresh();
+    } catch (err) {
+      console.error("Failed cleaning morning shifts:", err);
+      triggerToast("Failed to clean morning shift schedules.");
+    } finally {
+      setIsCleaningMorningShifts(false);
+    }
+  };
+
   return (
     <div className="space-y-6 w-full min-w-0">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
@@ -1296,6 +1537,31 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
           </button>
         </div>
       </div>
+
+      {/* Cleanup banner when Morning Shift employees still have leftover Night Shift schedules */}
+      {morningStaffWithNightLeak.length > 0 && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300/80 dark:border-amber-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                {morningStaffWithNightLeak.length} Morning Shift employee{morningStaffWithNightLeak.length > 1 ? "s still have" : " still has"} a leftover Night Shift schedule
+              </p>
+              <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                {morningStaffWithNightLeak.map(e => e.fullName).join(", ")} — remove their night shift schedule cleanly (only single-date Quick Shift Changes to Night Shift will pay 10% Night Diff).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isCleaningMorningShifts}
+            onClick={handleCleanMorningStaffNightShifts}
+            className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-bold text-xs shrink-0 cursor-pointer transition-all shadow-xs"
+          >
+            {isCleaningMorningShifts ? "Fixing..." : "Remove Night Shift from Morning Staff"}
+          </button>
+        </div>
+      )}
 
       {/* Filter and Search Action Row */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1432,8 +1698,13 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                               {tp.isExtended ? "Training · 2 Mos (8 Wks)" : "Training · 1 Mo (4 Wks)"}
                             </span>
                             <div className="text-[9px] text-zinc-500 dark:text-zinc-400">
-                              Wk {tp.currentWeek}/{tp.totalWeeks} · {tp.isCompleted ? "Period Ended" : `${tp.daysRemaining}d left`} (Ends {tp.endDate})
+                              Wk {tp.currentWeek}/{tp.totalWeeks} · {tp.isCompleted ? "Training Done" : `${tp.daysRemaining}d left`} (Ends {tp.endDate})
                             </div>
+                            {(tp.isFinishingThisWeek || tp.isCompleted) && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/50">
+                                ✓ {tp.isCompleted ? "Ready for Graduation / Final Cutoff" : "Done Training This Week"}
+                              </span>
+                            )}
                           </div>
                         );
                       })() : (
@@ -1447,8 +1718,17 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                     <td className="py-3.5 px-4 font-mono text-center">
                       {(() => {
                         const sched = getEmployeeSchedule(emp, settings);
+                        const shiftInfo = getEmployeeShiftSummaryLabel(emp, settings);
+                        const isMorning = shiftInfo.group === "morning";
                         return (
-                          <div className="inline-flex flex-col items-center">
+                          <div className="inline-flex flex-col items-center gap-0.5">
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold border uppercase tracking-wider ${
+                              isMorning
+                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/50"
+                                : "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-400/50"
+                            }`}>
+                              {isMorning ? "☀️ Morning · Mon–Fri" : "🌙 Evening · Mon–Sat"}
+                            </span>
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold border flex items-center gap-1 ${
                               sched.isOverride
                                 ? "bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800"
@@ -1461,15 +1741,15 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                                 : "bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700"
                             }`}>
                               {sched.isOverride ? <Zap className="w-2.5 h-2.5 text-amber-500 fill-amber-500 shrink-0" /> : <Clock className="w-2.5 h-2.5 shrink-0" />}
-                              {sched.isRestDay ? "Rest Day" : sched.label}
+                              {sched.isRestDay ? `Rest Day (${shiftInfo.timeRange})` : sched.label}
                             </span>
                             <span className="text-[9px] text-zinc-400 dark:text-zinc-500 mt-0.5">
                               {sched.isOverride ? (
                                 <strong className="text-amber-600 dark:text-amber-400 font-semibold">Today's Override • {sched.requiredHours}h</strong>
                               ) : sched.source === "weekly" ? (
-                                <span>{(sched.dayOfWeek || "").slice(0,3).toUpperCase()} • {sched.requiredHours}h • {sched.notes}</span>
+                                <span>{(sched.dayOfWeek || "").slice(0,3).toUpperCase()} • {sched.requiredHours}h • ÷{shiftInfo.defaultDivisor}d/mo</span>
                               ) : (
-                                <span>{sched.requiredHours}h • {sched.notes}</span>
+                                <span>{sched.requiredHours}h • ÷{shiftInfo.defaultDivisor}d/mo</span>
                               )}
                             </span>
                             <button
@@ -1487,19 +1767,29 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
 
                     {/* Basic rate */}
                     <td className="py-3.5 px-4 font-mono text-right font-bold text-zinc-800 dark:text-zinc-200">
-                      {isEmployeeInTraining(emp) ? (
+                      {isEmployeeInTraining(emp) ? (() => {
+                        const monthlyAllow = emp.allowance || 5000;
+                        const opt = emp.traineePayoutOption || "half";
+                        const advTaken = emp.traineeAdvancedAmount || 0;
+                        const remainingAfterAdv = Math.max(0, monthlyAllow - advTaken);
+                        return (
                         <div>
                           <div className="text-amber-600 dark:text-amber-400">
-                            ₱{(emp.allowance || 5000).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                            ₱{monthlyAllow.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                           </div>
                           <span className="block text-[10px] font-normal text-zinc-500 dark:text-zinc-400">
                             Fixed Allowance/mo · No OT
                           </span>
                           <span className="block text-[9px] font-normal text-zinc-400">
-                            ₱{((emp.allowance || 5000) / 2).toLocaleString()}/cutoff · Basic ₱0
+                            {opt === "full"
+                              ? `Full ₱${monthlyAllow.toLocaleString()}/cutoff · Basic ₱0`
+                              : opt === "advanced"
+                              ? `He Advanced ₱${advTaken.toLocaleString()} · Due ₱${remainingAfterAdv.toLocaleString()}`
+                              : `Half ₱${(monthlyAllow / 2).toLocaleString()}/cutoff · Basic ₱0`}
                           </span>
                         </div>
-                      ) : (
+                        );
+                      })() : (
                         <>
                           <div>₱{(emp.salary ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
                           <span className="block text-[10px] font-normal text-zinc-450 dark:text-zinc-500 font-mono">₱{emp.dailyRate || 0}/day</span>
@@ -1810,7 +2100,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                       </div>
                     </div>
                     <span className="px-2 py-0.5 rounded-full text-[9px] font-mono font-black bg-amber-500 text-slate-950 uppercase self-start sm:self-auto">
-                      {trainingMonths === 2 ? "2 Months · 8 Weeks (56 Days)" : "1 Month · 4 Weeks (28 Days)"}
+                      {trainingMonths === 2 ? "2 Months · 8 Weeks" : "1 Month · 4 Weeks"}
                     </span>
                   </div>
 
@@ -1819,7 +2109,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                       type="button"
                       onClick={() => {
                         setTrainingMonths(1);
-                        setTrainingEndDate(computeTrainingEndDate(trainingStartDate || dateHired || getBusinessDate(), 1));
+                        setTrainingEndDate(computeTrainingEndDate(trainingStartDate || dateHired || getBusinessDate(), 1, "workdays"));
                       }}
                       className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                         trainingMonths === 1
@@ -1829,16 +2119,16 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                     >
                       <div className="text-xs font-bold text-zinc-900 dark:text-white flex items-center justify-between">
                         <span>1 Month Training Only</span>
-                        <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">4 Weeks</span>
+                        <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">4 Work Wks</span>
                       </div>
-                      <p className="text-[10px] text-zinc-500 mt-0.5">28 total calendar days before becoming a regular employee</p>
+                      <p className="text-[10px] text-zinc-500 mt-0.5">4 Mon–Fri weeks (20 workdays, e.g. Oct 26 → Nov 20)</p>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => {
                         setTrainingMonths(2);
-                        setTrainingEndDate(computeTrainingEndDate(trainingStartDate || dateHired || getBusinessDate(), 2));
+                        setTrainingEndDate(computeTrainingEndDate(trainingStartDate || dateHired || getBusinessDate(), 2, "workdays"));
                       }}
                       className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                         trainingMonths === 2
@@ -1848,9 +2138,9 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                     >
                       <div className="text-xs font-bold text-zinc-900 dark:text-white flex items-center justify-between">
                         <span>Extend to 2 Months</span>
-                        <span className="text-[10px] font-mono text-orange-600 dark:text-orange-400">8 Weeks</span>
+                        <span className="text-[10px] font-mono text-orange-600 dark:text-orange-400">8 Work Wks</span>
                       </div>
-                      <p className="text-[10px] text-zinc-500 mt-0.5">56 total days if trainee needs more time to learn first</p>
+                      <p className="text-[10px] text-zinc-500 mt-0.5">8 Mon–Fri weeks (40 workdays) if trainee needs more time</p>
                     </button>
                   </div>
 
@@ -1865,20 +2155,40 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                         onChange={(e) => {
                           const s = e.target.value;
                           setTrainingStartDate(s);
-                          setTrainingEndDate(computeTrainingEndDate(s, trainingMonths));
+                          setTrainingEndDate(computeTrainingEndDate(s, trainingMonths, "workdays"));
                         }}
                         className="w-full text-xs px-3 py-1.5 bg-white dark:bg-zinc-950 border border-amber-200 dark:border-amber-800 rounded-lg font-mono font-bold text-zinc-900 dark:text-white"
                       />
                     </div>
                     <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-amber-900 dark:text-amber-300 font-mono">
-                        TRAINING END DATE ({trainingMonths * 4} WEEKS / {trainingMonths * 28} DAYS)
-                      </label>
+                      <div className="flex items-center justify-between gap-1">
+                        <label className="text-[10px] font-bold text-amber-900 dark:text-amber-300 font-mono">
+                          TRAINING END DATE (EDITABLE)
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setTrainingEndDate(computeTrainingEndDate(trainingStartDate || dateHired || getBusinessDate(), trainingMonths, "workdays"))}
+                            className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-200/80 hover:bg-amber-300 dark:bg-amber-900/50 dark:hover:bg-amber-800 text-amber-900 dark:text-amber-200 cursor-pointer"
+                            title="Calculate 4 Mon–Fri work weeks (e.g. Oct 26 → Nov 20)"
+                          >
+                            {trainingMonths * 4} Work Wks
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTrainingEndDate(computeTrainingEndDate(trainingStartDate || dateHired || getBusinessDate(), trainingMonths, "calendar"))}
+                            className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-zinc-200 hover:bg-zinc-300 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                            title="Calculate 28 calendar days per month"
+                          >
+                            {trainingMonths * 28} Cal Days
+                          </button>
+                        </div>
+                      </div>
                       <input
                         type="date"
-                        readOnly
                         value={trainingEndDate}
-                        className="w-full text-xs px-3 py-1.5 bg-amber-100/60 dark:bg-zinc-900 border border-amber-200 dark:border-amber-800 rounded-lg font-mono font-bold text-amber-900 dark:text-amber-300 cursor-not-allowed"
+                        onChange={(e) => setTrainingEndDate(e.target.value)}
+                        className="w-full text-xs px-3 py-1.5 bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-700 rounded-lg font-mono font-bold text-amber-900 dark:text-amber-300 focus:outline-none focus:ring-1 focus:ring-amber-500"
                       />
                     </div>
                   </div>
@@ -1897,6 +2207,100 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                       />
                     </div>
                   )}
+
+                  {/* Trainee Cutoff Release Option: Full / Half / He Advanced */}
+                  <div className="pt-2 border-t border-amber-200/70 dark:border-amber-800/50 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[10px] font-bold text-amber-900 dark:text-amber-300 font-mono uppercase">
+                        TRAINEE ALLOWANCE PAYOUT OPTION
+                      </label>
+                      <span className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                        Monthly Base: ₱{(allowance || 5000).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setTraineePayoutOption("full")}
+                        className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                          traineePayoutOption === "full"
+                            ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                            : "bg-white dark:bg-zinc-950 border-amber-200 dark:border-amber-900/50 text-zinc-700 dark:text-zinc-300"
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">Full</div>
+                        <div className={`text-[9px] font-mono ${traineePayoutOption === "full" ? "text-emerald-100" : "text-zinc-500"}`}>
+                          ₱{(allowance || 5000).toLocaleString()} release
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setTraineePayoutOption("half")}
+                        className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                          traineePayoutOption === "half"
+                            ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                            : "bg-white dark:bg-zinc-950 border-amber-200 dark:border-amber-900/50 text-zinc-700 dark:text-zinc-300"
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">Half</div>
+                        <div className={`text-[9px] font-mono ${traineePayoutOption === "half" ? "text-blue-100" : "text-zinc-500"}`}>
+                          ₱{((allowance || 5000) / 2).toLocaleString()} / cutoff
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTraineePayoutOption("advanced");
+                          if (!traineeAdvancedAmount) setTraineeAdvancedAmount(allowance || 5000);
+                        }}
+                        className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                          traineePayoutOption === "advanced"
+                            ? "bg-amber-500 text-slate-950 border-amber-500 shadow-xs"
+                            : "bg-white dark:bg-zinc-950 border-amber-200 dark:border-amber-900/50 text-zinc-700 dark:text-zinc-300"
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">He Advanced</div>
+                        <div className={`text-[9px] font-mono ${traineePayoutOption === "advanced" ? "text-slate-900 font-bold" : "text-zinc-500"}`}>
+                          Took advance
+                        </div>
+                      </button>
+                    </div>
+
+                    {traineePayoutOption === "advanced" && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 rounded-xl bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-800">
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-bold text-amber-900 dark:text-amber-300 font-mono">
+                            AMOUNT HE ALREADY ADVANCED (₱)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="100"
+                            value={traineeAdvancedAmount}
+                            onChange={(e) => setTraineeAdvancedAmount(parseFloat(e.target.value) || 0)}
+                            className="w-full text-xs px-2.5 py-1.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg font-mono font-bold text-right dark:text-white"
+                          />
+                          <p className="text-[9px] font-mono text-emerald-600 dark:text-emerald-400 font-bold">
+                            Remaining Due: ₱{Math.max(0, (allowance || 5000) - (traineeAdvancedAmount || 0)).toLocaleString()}
+                          </p>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-bold text-zinc-500 font-mono">
+                            ADVANCE NOTE (FOR BOSS SHEET)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="e.g. Already advanced ₱2,500 on Nov 10"
+                            value={traineeAdvanceNote}
+                            onChange={(e) => setTraineeAdvanceNote(e.target.value)}
+                            className="w-full text-xs px-2.5 py-1.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg dark:text-white"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1924,8 +2328,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                       onChange={(e) => {
                         const val = parseFloat(e.target.value) || 0;
                         setSalary(val);
-                        // Standard billing: (Monthly basic salary / 20 days / 8 hours) to ensure extreme precision
-                        const autoOt = parseFloat(((val / 20) / 8).toFixed(2));
+                        const autoOt = parseFloat(((val / effectiveDivisor) / 8).toFixed(2));
                         setOtRate(autoOt);
                       }}
                       className="w-full text-xs px-3 py-1.5 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-808 rounded-lg focus:outline-none font-semibold dark:text-zinc-100 font-mono text-right disabled:opacity-50 disabled:cursor-not-allowed"
@@ -1967,14 +2370,43 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                   </div>
                 </div>
 
+                {employmentType !== "Training" && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200/50 dark:border-zinc-800">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-bold font-mono text-zinc-500 uppercase">Working Days / Month Divisor:</span>
+                      {[
+                        { val: 20, label: "20d (Mon–Fri)" },
+                        { val: 22, label: "22d (Std Mo)" },
+                        { val: 26, label: "26d (Mon–Sat)" },
+                      ].map(opt => (
+                        <button
+                          key={opt.val}
+                          type="button"
+                          onClick={() => {
+                            setWorkingDaysPerMonth(opt.val);
+                            if (salary > 0) setOtRate(parseFloat(((salary / opt.val) / 8).toFixed(2)));
+                          }}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border cursor-pointer transition-colors ${
+                            effectiveDivisor === opt.val
+                              ? "bg-blue-600 text-white border-blue-600"
+                              : "bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:border-blue-400"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-zinc-200/50 dark:border-zinc-800">
                   <span className="text-zinc-500 font-mono font-medium">
-                    {employmentType === "Training" ? "Training Payroll Summary:" : "Calculated Daily Rate:"}
+                    {employmentType === "Training" ? "Training Payroll Summary:" : `Calculated Daily Rate (÷ ${effectiveDivisor} days):`}
                   </span>
                   <span className="font-bold text-blue-600 font-mono text-xs">
                     {employmentType === "Training"
                       ? `₱${((allowance || 5000) / 2).toLocaleString(undefined, { minimumFractionDigits: 2 })} / cutoff (Fixed ₱${(allowance || 5000).toLocaleString()}/mo · No OT)`
-                      : `₱${(calculatedDailyRate || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`}
+                      : `₱${(calculatedDailyRate || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })} / day (₱${(calculatedDailyRate / 8).toFixed(2)}/hr)`}
                   </span>
                 </div>
 
@@ -2119,7 +2551,7 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                         const previousRates = salaryHistory.filter(r => r.effectiveDate < newRateEffectiveDate);
                         const prev = previousRates.length > 0 ? previousRates[previousRates.length - 1].salary : salary;
                         const { increaseAmount, increasePercentage } = calculateSalaryIncrease(newRateSalary, prev);
-                        const newDaily = parseFloat((newRateSalary / 20).toFixed(2));
+                        const newDaily = parseFloat((newRateSalary / effectiveDivisor).toFixed(2));
                         return (
                           <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-white dark:bg-zinc-900 rounded-lg border border-emerald-100 dark:border-emerald-900/40 text-[11px] font-mono">
                             <div className="flex items-center gap-3">
@@ -2216,10 +2648,10 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                   <div className="flex flex-col">
                     <span className="text-[11px] font-bold text-purple-900 dark:text-purple-300 tracking-wide font-mono flex items-center gap-1.5">
                       <Clock className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0" />
-                      WORK SCHEDULE (PER-DAY & SHIFTS)
+                      WORK SCHEDULE (MORNING MON–FRI vs EVENING MON–SAT)
                     </span>
                     <span className="text-[10px] text-zinc-500 font-sans mt-0.5">
-                      Configure custom work hours for each day of the week (Monday to Sunday)
+                      Morning shifts anchor to their calendar date (Mon–Fri); Evening overnight shifts anchor to shift start date (Mon–Sat).
                     </span>
                   </div>
                   
@@ -2250,8 +2682,14 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                       type="button"
                       onClick={() => {
                         setScheduleType("default");
-                        setWorkHourStart(settings?.workHourStart || "21:00");
-                        setWorkHourEnd(settings?.workHourEnd || "06:00");
+                        const safeMorning = getSafeMorningShiftDefaults(settings);
+                        if (shiftGroup === "morning") {
+                          setWorkHourStart(safeMorning.start);
+                          setWorkHourEnd(safeMorning.end);
+                        } else {
+                          setWorkHourStart(settings?.workHourStart || "22:00");
+                          setWorkHourEnd(settings?.workHourEnd || "07:00");
+                        }
                         setRequiredHours(8);
                       }}
                       className={`px-2.5 py-1 text-[10px] font-mono font-bold rounded cursor-pointer transition-all ${
@@ -2265,6 +2703,65 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                   </div>
                 </div>
 
+                {editEmployee?.scheduleOverride && isQualifyingNightShift(editEmployee.scheduleOverride.workHourStart, editEmployee.scheduleOverride.workHourEnd) && (
+                  <div className="p-2.5 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-indigo-900 dark:text-indigo-200">
+                      🌙 Active Night Shift Override on <strong>{editEmployee.scheduleOverride.date}</strong> ({formatTo12Hour(editEmployee.scheduleOverride.workHourStart)} – {formatTo12Hour(editEmployee.scheduleOverride.workHourEnd)})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!editEmployee?.id) return;
+                        await updateDoc(doc(db, "employees", editEmployee.id), { scheduleOverride: null });
+                        setEditEmployee({ ...editEmployee, scheduleOverride: null });
+                        triggerToast(`Removed Night Shift override for ${editEmployee.fullName}`);
+                        onRefresh();
+                      }}
+                      className="px-2 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold text-[10px] shrink-0 cursor-pointer"
+                    >
+                      Remove Night Override
+                    </button>
+                  </div>
+                )}
+
+                {/* Shift Group Switcher */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => applyPresetToWeekly("morning6to3")}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      shiftGroup === "morning"
+                        ? "bg-amber-500/15 border-amber-500 text-amber-900 dark:text-amber-200 ring-1 ring-amber-400/40"
+                        : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
+                    }`}
+                  >
+                    <div className="text-[11px] font-extrabold font-mono flex items-center justify-between">
+                      <span>☀️ MORNING SHIFT</span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-200">MON–FRI</span>
+                    </div>
+                    <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      Same-day clock-in/out (e.g. 6AM–3PM or 9AM–6PM) · Sat–Sun Rest
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPresetToWeekly("dstNight")}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      shiftGroup === "evening"
+                        ? "bg-indigo-500/15 border-indigo-500 text-indigo-900 dark:text-indigo-200 ring-1 ring-indigo-400/40"
+                        : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
+                    }`}
+                  >
+                    <div className="text-[11px] font-extrabold font-mono flex items-center justify-between">
+                      <span>🌙 EVENING SHIFT</span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-700 dark:text-indigo-300">MON–SAT</span>
+                    </div>
+                    <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      Overnight (e.g. Dec 1 10PM → Dec 2 7AM or 9PM–6AM) · Sun Rest
+                    </div>
+                  </button>
+                </div>
+
                 {scheduleType === "weekly" ? (
                   <div className="space-y-3 pt-2 border-t border-dashed border-purple-200 dark:border-purple-900/40">
                     {/* Presets Toolbar */}
@@ -2272,47 +2769,63 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                       <div className="flex items-center justify-between mb-1.5">
                         <label className="text-[10px] font-bold text-purple-900 dark:text-purple-300 font-mono tracking-wider flex items-center gap-1">
                           <Sparkles className="w-3 h-3 text-purple-500" />
-                          QUICK SCHEDULE TEMPLATES
+                          QUICK SHIFT TEMPLATES
                         </label>
                         <button
                           type="button"
                           onClick={() => applyPresetToWeekly("copyMonday")}
                           className="text-[9px] font-mono text-purple-700 dark:text-purple-300 font-bold hover:underline flex items-center gap-1 cursor-pointer"
                         >
-                          <Copy className="w-2.5 h-2.5" /> Copy Mon to Tue–Sat
+                          <Copy className="w-2.5 h-2.5" /> Copy Mon to Workdays
                         </button>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => applyPresetToWeekly("morning6to3")}
+                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-amber-500/10 border-amber-400/50 hover:bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                        >
+                          <div className="font-bold">☀️ Morning 6:00 AM – 3:00 PM</div>
+                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Fri • Break 10AM • Sat-Sun Off</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyPresetToWeekly("morning9to6")}
+                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-amber-500/10 border-amber-400/50 hover:bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                        >
+                          <div className="font-bold">☀️ Morning 9:00 AM – 6:00 PM</div>
+                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Fri • Break 1PM • Sat-Sun Off</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyPresetToWeekly("morning8to5")}
+                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 hover:border-amber-400 text-zinc-700 dark:text-zinc-300"
+                        >
+                          <div className="font-bold">☀️ Morning 8:00 AM – 5:00 PM</div>
+                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Fri • Break 12PM • Sat-Sun Off</div>
+                        </button>
                         <button
                           type="button"
                           onClick={() => applyPresetToWeekly("dstNight")}
-                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-amber-500/10 border-amber-500/40 hover:bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-indigo-500/10 border-indigo-400/50 hover:bg-indigo-500/20 text-indigo-900 dark:text-indigo-200"
                         >
-                          <div className="font-bold flex items-center gap-1">☀️ DST Shift (10PM–7AM)</div>
-                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Sat 10PM–7AM • Break 3AM</div>
+                          <div className="font-bold">🌙 Evening 10:00 PM – 7:00 AM</div>
+                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Sat • Break 3AM • Sun Off</div>
                         </button>
                         <button
                           type="button"
                           onClick={() => applyPresetToWeekly("standardNight")}
-                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 hover:border-purple-300 text-zinc-700 dark:text-zinc-300"
+                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-indigo-500/10 border-indigo-400/50 hover:bg-indigo-500/20 text-indigo-900 dark:text-indigo-200"
                         >
-                          <div className="font-bold">Standard Night (9PM–6AM)</div>
-                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Sat 9PM–6AM • Break 2AM</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyPresetToWeekly("standardDay")}
-                          className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 hover:border-purple-300 text-zinc-700 dark:text-zinc-300"
-                        >
-                          <div className="font-bold">Standard Day (8AM–5PM)</div>
-                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Fri 8AM–5PM • Sat-Sun Off</div>
+                          <div className="font-bold">🌙 Evening 9:00 PM – 6:00 AM</div>
+                          <div className="text-[9px] text-zinc-500 dark:text-zinc-400">Mon–Sat • Break 2AM • Sun Off</div>
                         </button>
                         <button
                           type="button"
                           onClick={() => applyPresetToWeekly("example")}
                           className="px-2.5 py-2 text-[10px] font-mono rounded-lg border text-left transition-all cursor-pointer bg-white dark:bg-zinc-950 border-purple-250 dark:border-purple-800 hover:bg-purple-50 dark:hover:bg-purple-950/30 text-purple-900 dark:text-purple-200"
                         >
-                          <div className="font-bold">Example Mixed Shifts</div>
+                          <div className="font-bold">Mixed Night Shifts</div>
                           <div className="text-[9px] text-zinc-500 dark:text-zinc-400 truncate">Mon-Tue 11PM • Wed-Sat 9PM</div>
                         </button>
                       </div>
@@ -2456,7 +2969,15 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                           type="time"
                           required
                           value={workHourStart}
-                          onChange={(e) => setWorkHourStart(e.target.value)}
+                          onChange={(e) => {
+                            const nextStart = e.target.value;
+                            setWorkHourStart(nextStart);
+                            if (isMorningShift(nextStart, workHourEnd)) {
+                              setShiftGroup("morning");
+                            } else if (isOvernightShift(nextStart, workHourEnd)) {
+                              setShiftGroup("evening");
+                            }
+                          }}
                           className="w-full text-xs px-3 py-2 bg-white dark:bg-zinc-950 border border-purple-200 dark:border-purple-900 rounded-lg focus:outline-none font-mono font-bold text-zinc-900 dark:text-white"
                         />
                         <span className="text-[9px] font-mono text-purple-600 dark:text-purple-400 block font-semibold">
@@ -2472,7 +2993,15 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                           type="time"
                           required
                           value={workHourEnd}
-                          onChange={(e) => setWorkHourEnd(e.target.value)}
+                          onChange={(e) => {
+                            const nextEnd = e.target.value;
+                            setWorkHourEnd(nextEnd);
+                            if (isMorningShift(workHourStart, nextEnd)) {
+                              setShiftGroup("morning");
+                            } else if (isOvernightShift(workHourStart, nextEnd)) {
+                              setShiftGroup("evening");
+                            }
+                          }}
                           className="w-full text-xs px-3 py-2 bg-white dark:bg-zinc-950 border border-purple-200 dark:border-purple-900 rounded-lg focus:outline-none font-mono font-bold text-zinc-900 dark:text-white"
                         />
                         <span className="text-[9px] font-mono text-purple-600 dark:text-purple-400 block font-semibold">
@@ -2738,25 +3267,25 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                   {/* Quick Shift Presets */}
                   <div>
                     <label className="text-[10px] font-bold text-zinc-500 font-mono tracking-wider block mb-1">
-                      QUICK SHIFT PRESETS
+                      QUICK SHIFT PRESETS (SEND TO NIGHT SHIFT OR MORNING)
                     </label>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                       <button
                         type="button"
                         onClick={() => {
-                          setOverrideStart("23:00");
-                          setOverrideEnd("08:00");
+                          setOverrideStart("22:00");
+                          setOverrideEnd("07:00");
                           setOverrideRequiredHours(8);
                           setOverrideBreakDuration(60);
-                          setOverrideReason("11:00 PM – 8:00 AM Shift");
+                          setOverrideReason("Sent to Night Shift (10:00 PM – 7:00 AM · +10% Night Diff)");
                         }}
                         className={`px-2 py-1.5 text-[10px] font-mono rounded-lg border text-center transition-all cursor-pointer ${
-                          overrideStart === "23:00" && overrideEnd === "08:00"
-                            ? "bg-amber-100 dark:bg-amber-950/50 border-amber-400 text-amber-900 dark:text-amber-200 font-bold"
-                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-amber-300"
+                          overrideStart === "22:00" && overrideEnd === "07:00"
+                            ? "bg-indigo-600 text-white border-indigo-600 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-indigo-400"
                         }`}
                       >
-                        11:00 PM – 8:00 AM
+                        🌙 10:00 PM – 7:00 AM
                       </button>
                       <button
                         type="button"
@@ -2765,32 +3294,32 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                           setOverrideEnd("06:00");
                           setOverrideRequiredHours(8);
                           setOverrideBreakDuration(60);
-                          setOverrideReason("9:00 PM – 6:00 AM Shift");
+                          setOverrideReason("Sent to Night Shift (9:00 PM – 6:00 AM · +10% Night Diff)");
                         }}
                         className={`px-2 py-1.5 text-[10px] font-mono rounded-lg border text-center transition-all cursor-pointer ${
                           overrideStart === "21:00" && overrideEnd === "06:00"
-                            ? "bg-amber-100 dark:bg-amber-950/50 border-amber-400 text-amber-900 dark:text-amber-200 font-bold"
-                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-amber-300"
+                            ? "bg-indigo-600 text-white border-indigo-600 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-indigo-400"
                         }`}
                       >
-                        9:00 PM – 6:00 AM
+                        🌙 9:00 PM – 6:00 AM
                       </button>
                       <button
                         type="button"
                         onClick={() => {
-                          setOverrideStart("08:00");
-                          setOverrideEnd("17:00");
+                          setOverrideStart("06:00");
+                          setOverrideEnd("15:00");
                           setOverrideRequiredHours(8);
                           setOverrideBreakDuration(60);
-                          setOverrideReason("8:00 AM – 5:00 PM Shift");
+                          setOverrideReason("Morning Shift (6:00 AM – 3:00 PM)");
                         }}
                         className={`px-2 py-1.5 text-[10px] font-mono rounded-lg border text-center transition-all cursor-pointer ${
-                          overrideStart === "08:00" && overrideEnd === "17:00"
-                            ? "bg-amber-100 dark:bg-amber-950/50 border-amber-400 text-amber-900 dark:text-amber-200 font-bold"
-                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-amber-300"
+                          overrideStart === "06:00" && overrideEnd === "15:00"
+                            ? "bg-amber-500 text-slate-950 border-amber-500 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-amber-400"
                         }`}
                       >
-                        8:00 AM – 5:00 PM
+                        ☀️ 6:00 AM – 3:00 PM
                       </button>
                       <button
                         type="button"
@@ -2799,18 +3328,23 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
                           setOverrideEnd("18:00");
                           setOverrideRequiredHours(8);
                           setOverrideBreakDuration(60);
-                          setOverrideReason("9:00 AM – 6:00 PM Shift");
+                          setOverrideReason("Morning Shift (9:00 AM – 6:00 PM)");
                         }}
                         className={`px-2 py-1.5 text-[10px] font-mono rounded-lg border text-center transition-all cursor-pointer ${
                           overrideStart === "09:00" && overrideEnd === "18:00"
-                            ? "bg-amber-100 dark:bg-amber-950/50 border-amber-400 text-amber-900 dark:text-amber-200 font-bold"
-                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-amber-300"
+                            ? "bg-amber-500 text-slate-950 border-amber-500 font-bold"
+                            : "bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-amber-400"
                         }`}
                       >
-                        9:00 AM – 6:00 PM
+                        ☀️ 9:00 AM – 6:00 PM
                       </button>
                     </div>
                   </div>
+                  {getEmployeeShiftGroup(shiftChangeModalEmployee, settings) === "morning" && isQualifyingNightShift(overrideStart, overrideEnd) && (
+                    <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 text-[11px] text-indigo-900 dark:text-indigo-200 font-semibold">
+                      🌙 This Morning Shift employee will automatically receive <strong>10% Night Shift Differential pay</strong> for hours worked on this Night Shift date ({overrideDate}) without changing their Mon–Fri Morning schedule.
+                    </div>
+                  )}
 
                   {/* Shift Timing Inputs */}
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
@@ -3213,8 +3747,8 @@ export default function EmployeeManager({ employees, onRefresh, isSuperAdmin, se
             <form onSubmit={handleConfirmExtendTraining} className="p-5 space-y-4">
               {(() => {
                 const startStr = extendModalEmployee.trainingStartDate || extendModalEmployee.dateHired || getBusinessDate();
-                const currentEnd = computeTrainingEndDate(startStr, 1);
-                const extendedEnd = computeTrainingEndDate(startStr, 2);
+                const currentEnd = extendModalEmployee.trainingEndDate || computeTrainingEndDate(startStr, 1, "workdays");
+                const extendedEnd = computeTrainingEndDate(startStr, 2, "workdays");
                 return (
                   <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs font-mono space-y-1.5">
                     <div className="flex justify-between">
