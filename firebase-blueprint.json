@@ -101,7 +101,8 @@
         "startDate": { "type": "string", "format": "date" },
         "endDate": { "type": "string", "format": "date" },
         "releaseDate": { "type": "string", "format": "date" },
-        "status": { "type": "string", "enum": ["Open", "Processing", "Completed"] }
+        "status": { "type": "string", "enum": ["Open", "Processing", "Completed"] },
+        "hiddenEmployeeIds": { "type": "array", "description": "Employee IDs or employeeNumbers hidden/excluded from this cutoff and exports" }
       },
       "required": ["periodId", "name", "startDate", "endDate", "releaseDate", "status"]
     },

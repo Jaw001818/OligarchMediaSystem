@@ -15,7 +15,8 @@ import {
   Sparkles,
   Printer,
   FileSpreadsheet,
-  Award
+  Award,
+  EyeOff
 } from "lucide-react";
 import { jsPDF } from "jspdf";
 
@@ -90,6 +91,7 @@ export default function BossCutoffAttendanceSummary({
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>(() => {
     return defaultPeriod ? defaultPeriod.periodId : "custom";
   });
+  const [includeHiddenInCutoff, setIncludeHiddenInCutoff] = useState(false);
 
   // Date range states
   const [customStartDate, setCustomStartDate] = useState<string>(() => {
@@ -212,12 +214,25 @@ export default function BossCutoffAttendanceSummary({
     return cap > 0 ? Math.min(cap, rawCount) : rawCount;
   }, [datesInRange, noWorkMap, activePeriodObj, settings?.standardWorkingDaysPerCutoff]);
 
+  const activePeriodHiddenSet = useMemo(() => {
+    return new Set(
+      (activePeriodObj?.hiddenEmployeeIds || [])
+        .map((v) => String(v || "").trim())
+        .filter(Boolean)
+    );
+  }, [activePeriodObj]);
+
   // Compile Cutoff Summaries for all cutoff-eligible employees (Active + Inactive/Resigned who worked or have records in this cutoff)
   const employeeSummaries = useMemo<EmployeeCutoffSummary[]>(() => {
     const cutoffStaff = employees.filter(emp => {
+      const empId = String(emp.id || "").trim();
+      const empNum = String(emp.employeeNumber || "").trim();
+      if (!includeHiddenInCutoff && activePeriodHiddenSet.size > 0) {
+        if ((empId && activePeriodHiddenSet.has(empId)) || (empNum && activePeriodHiddenSet.has(empNum))) {
+          return false;
+        }
+      }
       if (emp.status === "Active") return true;
-      const empId = String(emp.id || "");
-      const empNum = String(emp.employeeNumber || "");
       const empName = emp.fullName?.toLowerCase().trim();
 
       // Attendance in range
@@ -585,7 +600,7 @@ export default function BossCutoffAttendanceSummary({
         days: daysBreakdown
       };
     });
-  }, [employees, attendance, requests, datesInRange, customStartDate, customEndDate, effectiveSettings, activePeriodObj, gracePeriodMinutes, noWorkMap, noWorkDateSet]);
+  }, [employees, attendance, requests, datesInRange, customStartDate, customEndDate, effectiveSettings, activePeriodObj, activePeriodHiddenSet, includeHiddenInCutoff, gracePeriodMinutes, noWorkMap, noWorkDateSet]);
 
   // Overall Cutoff Aggregates
   const overallMetrics = useMemo(() => {
@@ -1263,7 +1278,26 @@ export default function BossCutoffAttendanceSummary({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {activePeriodHiddenSet.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setIncludeHiddenInCutoff(prev => !prev)}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all cursor-pointer flex items-center gap-1.5 ${
+                includeHiddenInCutoff
+                  ? "bg-amber-500 text-slate-950 border-amber-500"
+                  : "bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border-amber-500/35"
+              }`}
+              title="Toggle whether employees hidden in this cutoff are included in this summary and PDF export"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+              <span>
+                {includeHiddenInCutoff
+                  ? `Showing Hidden (${activePeriodHiddenSet.size})`
+                  : `Hiding ${activePeriodHiddenSet.size} Cutoff-Excluded`}
+              </span>
+            </button>
+          )}
           <button
             onClick={expandAll}
             className="px-3 py-1.5 text-xs font-semibold bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 rounded-lg transition-all cursor-pointer"

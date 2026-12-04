@@ -282,6 +282,7 @@ export interface PayrollPeriod {
   traineeDefaultAdvanceAmount?: number;
   traineeCustomPayouts?: Record<string, { option: TraineePayoutOption; amount: number; alreadyAdvanced?: number; note?: string }>;
   workingDaysPerCutoff?: number; // Standard working days per cutoff (e.g. 10; 0 = auto from shift calendar)
+  hiddenEmployeeIds?: string[]; // Employees hidden/excluded from this cutoff (not paid this cutoff & excluded from exports)
   payrollNotes?: string;
 }
 

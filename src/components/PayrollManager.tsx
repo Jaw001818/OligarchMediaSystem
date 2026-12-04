@@ -157,6 +157,13 @@ export default function PayrollManager({
   const [releaseEmailStatus, setReleaseEmailStatus] = useState("");
   const [isAuditPanelOpen, setIsAuditPanelOpen] = useState(true);
   const [isTableOpen, setIsTableOpen] = useState(true);
+  const [optimisticHiddenByPeriod, setOptimisticHiddenByPeriod] = useState<Record<string, string[]>>({});
+  const [isHiddenEmployeesModalOpen, setIsHiddenEmployeesModalOpen] = useState(false);
+  const [savingHiddenEmployees, setSavingHiddenEmployees] = useState(false);
+
+  useEffect(() => {
+    setOptimisticHiddenByPeriod({});
+  }, [periods]);
 
   // Bulk Release Modal & Email Dispatch states
   const [isReleaseModalOpen, setIsReleaseModalOpen] = useState(false);
@@ -651,8 +658,30 @@ export default function PayrollManager({
     return "Prorated Hours";
   };
 
+  const getEffectiveHiddenIds = (period?: PayrollPeriod | null): string[] => {
+    if (!period) return [];
+    if (optimisticHiddenByPeriod[period.periodId] !== undefined) {
+      return optimisticHiddenByPeriod[period.periodId];
+    }
+    return Array.isArray(period.hiddenEmployeeIds) ? period.hiddenEmployeeIds : [];
+  };
+
+  const isEmployeeHiddenInPeriod = (
+    target: { id?: string; employeeId?: string; employeeNumber?: string } | undefined | null,
+    period?: PayrollPeriod | null
+  ): boolean => {
+    if (!target || !period) return false;
+    const hiddenIds = getEffectiveHiddenIds(period);
+    if (!hiddenIds || hiddenIds.length === 0) return false;
+    const candidateKeys = [target.id, target.employeeId, target.employeeNumber]
+      .filter((v): v is string => Boolean(v && String(v).trim()))
+      .map((v) => String(v).trim());
+    return candidateKeys.some((k) => hiddenIds.includes(k));
+  };
+
   const isEmployeeTargetedInPeriod = (emp: Employee, period?: PayrollPeriod | null): boolean => {
     if (!period) return true;
+    if (isEmployeeHiddenInPeriod(emp, period)) return false;
     const empId = String(emp.id || "");
     const empNum = String(emp.employeeNumber || "");
     if (period.targetEmployeeIds && period.targetEmployeeIds.length > 0) {
@@ -1124,6 +1153,94 @@ export default function PayrollManager({
       console.error("Error updating cutoff working days:", err);
       showToast("Failed to update cutoff working days.", "error");
     }
+  };
+
+  const persistHiddenEmployeeIds = async (
+    period: PayrollPeriod,
+    nextHiddenIds: string[],
+    successText: string
+  ) => {
+    const uniqueHiddenIds = Array.from(
+      new Set(nextHiddenIds.map((v) => String(v).trim()).filter(Boolean))
+    );
+    setOptimisticHiddenByPeriod((prev) => ({
+      ...prev,
+      [period.periodId]: uniqueHiddenIds
+    }));
+    if (!period.id) {
+      showToast("Unable to update cutoff in database (missing period ID).", "error");
+      return;
+    }
+    setSavingHiddenEmployees(true);
+    try {
+      await updateDoc(doc(db, "payroll_periods", period.id), {
+        hiddenEmployeeIds: uniqueHiddenIds
+      });
+      showToast(successText, "success");
+      onRefresh();
+    } catch (err) {
+      console.error("Error updating hidden employees:", err);
+      setOptimisticHiddenByPeriod((prev) => {
+        const copy = { ...prev };
+        delete copy[period.periodId];
+        return copy;
+      });
+      showToast("Failed to update hidden employee list.", "error");
+    } finally {
+      setSavingHiddenEmployees(false);
+    }
+  };
+
+  const handleHideEmployeeFromCutoff = async (pr: Payroll) => {
+    if (!selectedPeriodObj) {
+      showToast("Please select a payroll cutoff period first.", "error");
+      return;
+    }
+    const emp = employees.find(
+      (e) =>
+        e.id === pr.employeeId ||
+        e.employeeNumber === pr.employeeNumber ||
+        (pr.fullName && e.fullName?.toLowerCase() === pr.fullName.toLowerCase())
+    );
+    const hideKeys = [emp?.id, emp?.employeeNumber, pr.employeeId, pr.employeeNumber]
+      .filter((v): v is string => Boolean(v && String(v).trim()))
+      .map((v) => String(v).trim());
+    const primaryKey = hideKeys[0];
+    if (!primaryKey) {
+      showToast("Could not identify employee ID to hide.", "error");
+      return;
+    }
+    const currentHidden = getEffectiveHiddenIds(selectedPeriodObj);
+    const nextHidden = Array.from(new Set([...currentHidden, primaryKey]));
+    await persistHiddenEmployeeIds(
+      selectedPeriodObj,
+      nextHidden,
+      `Hid ${pr.fullName} from this cutoff & PDF/CSV exports.`
+    );
+  };
+
+  const handleUnhideEmployeeFromCutoff = async (keysToRemove: string[], displayName?: string) => {
+    if (!selectedPeriodObj) return;
+    const removeSet = new Set(keysToRemove.map((k) => String(k).trim()).filter(Boolean));
+    const currentHidden = getEffectiveHiddenIds(selectedPeriodObj);
+    const nextHidden = currentHidden.filter((k) => !removeSet.has(String(k).trim()));
+    await persistHiddenEmployeeIds(
+      selectedPeriodObj,
+      nextHidden,
+      displayName
+        ? `Restored ${displayName} to this cutoff & exports.`
+        : "Restored employee to this cutoff."
+    );
+  };
+
+  const handleUnhideAllEmployeesFromCutoff = async () => {
+    if (!selectedPeriodObj) return;
+    await persistHiddenEmployeeIds(
+      selectedPeriodObj,
+      [],
+      "Restored all hidden employees to this cutoff."
+    );
+    setIsHiddenEmployeesModalOpen(false);
   };
 
   // 2. Automate/Precompute Salary calculations under current period
@@ -2452,9 +2569,9 @@ Official electronic payroll notification. Printable payslip statement is accessi
     const isReleased = existingList.some(p => p.status === "Released" || p.status === "Paid");
     
     // If it's already released or auto recalculation is disabled, return existing DB values
-    // unless there are absolutely no records, in which case we might show empty.
+    // (always excluding employees hidden for this cutoff).
     if (isReleased || settings.autoRecalculatePayroll === false) {
-      return existingList;
+      return existingList.filter((p) => !isEmployeeHiddenInPeriod(p, selectedPeriodObj));
     }
     
     // Auto-recalculate is active (or by default for Drafts).
@@ -2836,7 +2953,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         generatedAt: existing?.generatedAt || new Date().toISOString()
       };
     });
-  }, [payrolls, selectedPeriodId, selectedPeriodObj, employees, attendance, requests, cashAdvances, bossDebts, noWorkDays, noWorkDateSet, allowancePolicy, customAllowanceOverrides, settings]);
+  }, [payrolls, selectedPeriodId, selectedPeriodObj, optimisticHiddenByPeriod, employees, attendance, requests, cashAdvances, bossDebts, noWorkDays, noWorkDateSet, allowancePolicy, customAllowanceOverrides, settings]);
 
   const displayedPayrollList = useMemo(() => {
     const refDate = selectedPeriodObj?.endDate || getBusinessDate();
@@ -2864,10 +2981,59 @@ Official electronic payroll notification. Printable payslip statement is accessi
     });
   }, [currentPayrollList, payrollTableFilter, employees, selectedPeriodObj?.endDate, settings]);
 
+  const hiddenEmployeesInPeriod = useMemo(() => {
+    if (!selectedPeriodObj) return [];
+    const hiddenIds = getEffectiveHiddenIds(selectedPeriodObj);
+    if (hiddenIds.length === 0) return [];
+    const seenKeys = new Set<string>();
+    const rows: Array<{
+      key: string;
+      matchKeys: string[];
+      fullName: string;
+      employeeNumber: string;
+      status: string;
+      department: string;
+      isTraining: boolean;
+    }> = [];
+
+    hiddenIds.forEach((rawKey) => {
+      const emp = employees.find((e) => e.id === rawKey || e.employeeNumber === rawKey);
+      const pr = payrolls.find(
+        (p) =>
+          p.cutoffPeriodId === selectedPeriodObj.periodId &&
+          (p.employeeId === rawKey || p.employeeNumber === rawKey)
+      );
+      const canonicalKey = String(
+        emp?.id || emp?.employeeNumber || pr?.employeeId || pr?.employeeNumber || rawKey
+      );
+      if (seenKeys.has(canonicalKey)) return;
+      seenKeys.add(canonicalKey);
+      const matchKeys = [
+        rawKey,
+        emp?.id,
+        emp?.employeeNumber,
+        pr?.employeeId,
+        pr?.employeeNumber
+      ].filter((v): v is string => Boolean(v && String(v).trim()));
+      rows.push({
+        key: canonicalKey,
+        matchKeys: Array.from(new Set(matchKeys)),
+        fullName: emp?.fullName || pr?.fullName || rawKey,
+        employeeNumber: emp?.employeeNumber || pr?.employeeNumber || "—",
+        status: emp?.status || "Draft",
+        department: emp?.department || "Studio",
+        isTraining: isEmployeeInTraining(emp)
+      });
+    });
+
+    return rows;
+  }, [selectedPeriodObj, optimisticHiddenByPeriod, employees, payrolls]);
+
   // Boss Trainee Advance Sheet computed rows & handlers
   const traineeAdvanceSheetRows = useMemo(() => {
     const todayStr = advanceSheetRefDate || getBusinessDate();
     const list = employees.filter((emp) => {
+      if (isEmployeeHiddenInPeriod(emp, selectedPeriodObj)) return false;
       const isTrainee = isEmployeeInTraining(emp);
       if (advanceSheetScope === "custom") return emp.status === "Active" || isTrainee;
       if (!isTrainee) return false;
@@ -2985,7 +3151,8 @@ Official electronic payroll notification. Printable payslip statement is accessi
     advanceSheetCustomAmounts,
     advanceSheetCustomNotes,
     currentPayrollList,
-    selectedPeriodObj
+    selectedPeriodObj,
+    optimisticHiddenByPeriod
   ]);
 
   const selectedAdvanceRows = traineeAdvanceSheetRows.filter((r) => r.isSelected);
@@ -2994,7 +3161,9 @@ Official electronic payroll notification. Printable payslip statement is accessi
   const handleOpenTraineeAdvanceSheet = () => {
     const ref = getBusinessDate();
     setAdvanceSheetRefDate(ref);
-    const activeTrainees = employees.filter((e) => isEmployeeInTraining(e) && e.status === "Active");
+    const activeTrainees = employees.filter(
+      (e) => isEmployeeInTraining(e) && e.status === "Active" && !isEmployeeHiddenInPeriod(e, selectedPeriodObj)
+    );
     const finishing = activeTrainees.filter((e) => {
       const tp = getTrainingProgress(e, ref);
       const inCutoff = selectedPeriodObj
@@ -3482,7 +3651,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
         isAnomalous
       };
     });
-  }, [selectedPeriodObj, employees, attendance, requests, payrolls, noWorkDays, noWorkDateSet, settings]);
+  }, [selectedPeriodObj, optimisticHiddenByPeriod, employees, attendance, requests, payrolls, noWorkDays, noWorkDateSet, settings]);
 
   // 13TH MONTH PAY & ANNUAL ABSENCE AUDIT RECKONING ENGINE (P.D. 851 COMPLIANT)
   const annual13thMonthData = useMemo(() => {
@@ -4455,12 +4624,11 @@ Official electronic payroll notification. Printable payslip statement is accessi
       doc.setTextColor(15, 23, 42);
       
       // Handle potential long names elegantly
-      const shiftTag = p.shiftGroup === "morning" ? "[AM]" : "[PM]";
       let empName = p.fullName;
-      if (empName.length > 18) {
-        empName = empName.substring(0, 16) + "...";
+      if (empName.length > 24) {
+        empName = empName.substring(0, 22) + "...";
       }
-      doc.text(`${empName} ${shiftTag}`, margin + 2, y + 4.5);
+      doc.text(empName, margin + 2, y + 4.5);
       doc.setFont("helvetica", "normal");
       doc.setFontSize(7.5);
       doc.setTextColor(15, 23, 42);
@@ -5300,6 +5468,17 @@ Official electronic payroll notification. Printable payslip statement is accessi
                 Done Training This Week
               </button>
             </div>
+            {hiddenEmployeesInPeriod.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsHiddenEmployeesModalOpen(true)}
+                className="px-2.5 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                title="View or restore employees hidden from this cutoff & exports"
+              >
+                <EyeOff className="w-3 h-3" />
+                <span>Hidden ({hiddenEmployeesInPeriod.length})</span>
+              </button>
+            )}
             <span className="text-[10px] font-bold font-mono text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 ml-1">
               {isTableOpen ? "▼ COLLAPSE" : "▲ EXPAND"}
             </span>
@@ -5395,6 +5574,16 @@ Official electronic payroll notification. Printable payslip statement is accessi
                   ? 'Click "Compile Payroll Cutoff" on the top right to generate payroll calculations.'
                   : 'Check if there are any active employees or attendance records for this period.'}
               </p>
+              {hiddenEmployeesInPeriod.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsHiddenEmployeesModalOpen(true)}
+                  className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Manage Hidden Employees ({hiddenEmployeesInPeriod.length})</span>
+                </button>
+              )}
             </div>
           ) : (
             <table className="w-full text-left border-collapse text-xs">
@@ -5515,7 +5704,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
                           <div>+{currency}{((pr.otPay || 0) + (pr.extraDaysPay || 0)).toLocaleString()}</div>
                           {(pr.otHours || 0) > 0 && (
                             <span className="text-[10px] text-zinc-400 font-normal">
-                              {pr.otHours}h {selectedPeriodObj?.enableOT125 ? "@ 125%" : ""}
+                              {Number((pr.otHours || 0).toFixed(2))}h {selectedPeriodObj?.enableOT125 ? "@ 125%" : ""}
                             </span>
                           )}
                         </>
@@ -5525,7 +5714,7 @@ Official electronic payroll notification. Printable payslip statement is accessi
                       <td className="py-3 px-4 text-right font-mono text-indigo-600 dark:text-indigo-400">
                         <div>+{currency}{(pr.nightDiffPay || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
                         <span className="text-[10px] text-zinc-400 font-normal block">
-                          {pr.nightDiffHours || 0}h @ 10%
+                          {Number((pr.nightDiffHours || 0).toFixed(2))}h @ 10%
                         </span>
                         {(pr.shiftGroup === "morning" || (emp && getEmployeeShiftGroup(emp, settings) === "morning")) && (pr.nightDiffHours || 0) > 0 && (
                           <span className="text-[9px] text-indigo-500 dark:text-indigo-300 font-sans font-bold block">
@@ -5839,6 +6028,15 @@ Official electronic payroll notification. Printable payslip statement is accessi
                           title="Send Payslip Email to Employee"
                         >
                           <Mail className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        </button>
+                        {/* Hide employee from this cutoff & exports */}
+                        <button
+                          type="button"
+                          onClick={() => handleHideEmployeeFromCutoff(pr)}
+                          className="p-1 text-zinc-500 hover:text-amber-600 dark:text-zinc-400 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 border border-zinc-200 dark:border-zinc-800 rounded cursor-pointer transition-colors"
+                          title={`Hide ${pr.fullName} from this cutoff & PDF/CSV exports (not paid this cutoff)`}
+                        >
+                          <EyeOff className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
@@ -9449,6 +9647,104 @@ Official electronic payroll notification. Printable payslip statement is accessi
                   Boss Advance PDF
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hidden Employees Management Modal (Per-Cutoff Exclusion) */}
+      {isHiddenEmployeesModalOpen && selectedPeriodObj && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
+          <div className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
+            <div className="px-5 py-4 bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                  <EyeOff className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-zinc-900 dark:text-white">
+                    Hidden Employees in Cutoff ({hiddenEmployeesInPeriod.length})
+                  </h3>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Excluded from payroll list, totals, voucher release, emails &amp; PDF/CSV exports for{" "}
+                    <strong className="text-zinc-700 dark:text-zinc-200">{selectedPeriodObj.name}</strong>.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsHiddenEmployeesModalOpen(false)}
+                className="p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 max-h-[60vh] overflow-y-auto space-y-2">
+              {hiddenEmployeesInPeriod.length === 0 ? (
+                <div className="py-8 text-center text-zinc-400 text-xs">
+                  No hidden employees in this cutoff. Use the Hide (<EyeOff className="w-3.5 h-3.5 inline" />) button on any table row to exclude someone not paid this cutoff.
+                </div>
+              ) : (
+                hiddenEmployeesInPeriod.map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-zinc-900 dark:text-white truncate">
+                          {item.fullName}
+                        </span>
+                        {item.status !== "Active" && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-bold uppercase font-mono">
+                            {item.status}
+                          </span>
+                        )}
+                        {item.isTraining && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 font-bold uppercase font-mono">
+                            Trainee
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400 mt-0.5">
+                        #{item.employeeNumber} · {item.department} · Not paid this cutoff
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingHiddenEmployees}
+                      onClick={() => handleUnhideEmployeeFromCutoff(item.matchKeys, item.fullName)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Restore</span>
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-zinc-50 dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+              {hiddenEmployeesInPeriod.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={savingHiddenEmployees}
+                  onClick={handleUnhideAllEmployeesFromCutoff}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-bold cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  Restore All ({hiddenEmployeesInPeriod.length})
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                onClick={() => setIsHiddenEmployeesModalOpen(false)}
+                className="px-4 py-1.5 rounded-lg bg-zinc-200 hover:bg-zinc-300 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-100 text-xs font-bold cursor-pointer transition-colors"
+              >
+                Close
+              </button>
             </div>
           </div>
         </div>
